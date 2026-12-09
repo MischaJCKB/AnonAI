@@ -1,0 +1,5783 @@
+﻿<#
+.SYNOPSIS
+    SecMask - samostatny jednosouborovy nastroj pro anonymizaci / deanonymizaci textu pred vlozenim do externi AI.
+
+.DESCRIPTION
+    Vygenerovano skriptem Build-SingleFile.ps1 - needitujte rucne, menit zdrojove soubory a znovu sestavit.
+    Obsahuje modul, CLI, GUI i vychozi konfiguraci. Volitelny local.config.psd1 se hleda vedle tohoto souboru.
+    Spusteni: powershell -ExecutionPolicy Bypass -File .\SecMask.ps1 [-Mode Anonymize|Deanonymize|ListSessions|TestOllama|PurgeSession|Gui] ...
+    Pokud je soubor zablokovan po stazeni/kopii (Mark of the Web): Unblock-File .\SecMask.ps1
+
+.EXAMPLE
+    .\SecMask.ps1 -Mode Anonymize -Clipboard -IncludePromptPrefix -ShowAuditSummary
+.EXAMPLE
+    .\SecMask.ps1 -Mode Deanonymize -SessionId soc-20261125-071500-ab12cd -Clipboard
+.EXAMPLE
+    .\SecMask.ps1 -Mode Gui
+#>
+#requires -Version 5.1
+[CmdletBinding(DefaultParameterSetName = 'Run')]
+param(
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateSet('Anonymize', 'Deanonymize', 'ListSessions', 'TestOllama', 'PurgeSession', 'Gui')]
+    [string]$Mode,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$InputFile,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$OutputFile,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$Text,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$Clipboard,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$SessionId,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$UseLocalAI,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$StrictAI,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$AllowInsecureOllama,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$DisableEntropy,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$StrictRedaction,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$OllamaEndpoint,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$OllamaModel,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$CodeSafe,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$IncludePromptPrefix,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$ShowAuditSummary,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string[]]$CustomTerms,
+
+    # Passphrase prijima string i SecureString; bezpecneji je -AskPassphrase (nezustane v historii prikazu)
+    [Parameter(ParameterSetName = 'Run')]
+    [object]$Passphrase,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$AskPassphrase,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [int]$ClearClipboardSeconds = -1,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$VaultDirectory,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$ConfigPath,
+
+    # Pouze pro testy: GUI se sestavi, ale nezobrazi (okno nesmi blokovat automatizovany test)
+    [Parameter(ParameterSetName = 'Run', DontShow)]
+    [switch]$NoShow
+)
+
+$script:SecMaskDefaultConfigText = @'
+@{
+    # Endpoint Ollama serveru. Vychozi je loopback; vzdaleny server nastavte v Config\local.config.psd1 (doporuceno https:// pres TLS reverse proxy)
+    OllamaEndpoint        = 'http://localhost:11434'
+    OllamaModel           = 'qwen2.5:14b'
+    OllamaTimeoutSeconds  = 45
+    OllamaConnectTimeoutMs = 1500
+    OllamaNumCtx          = 8192
+    UseLocalAIByDefault   = $false
+
+    # Odeslani textu do Ollamy pres nesifrovane HTTP na jinou nez loopback adresu je ve vychozim stavu zakazano
+    AllowInsecureOllama   = $false
+
+    # Cteni PDF: cesta k pdftotext.exe (Poppler/Xpdf), pokud neni v PATH; prazdne = hledat v PATH
+    PdfToTextPath         = ''
+    # Posledni zaloha pro PDF: otevrit v Microsoft Word (je-li nainstalovan). V SOC prostredi je vychozi false (ochrana pred neduveryhodnymi PDF)
+    PdfWordFallback       = $false
+
+    # Po kolika sekundach vymazat schranku po anonymizaci/deanonymizaci (0 = nemazat); maze se jen nezmeneny obsah
+    ClipboardAutoClearSeconds = 0
+
+    # Format tokenu: 'Bracket' ([[ANON:TYPE:001]]) nebo 'CodeSafe' (ANON_TYPE_001)
+    DefaultTokenFormat    = 'Bracket'
+
+    # Automaticke rozsireni jednou detekovanych entit (jmena, projekty, tajemstvi) na vsechny dalsi vyskyty v textu i session
+    PropagateDetectedEntities = $true
+
+    # Kategorie, ktere se maji pouze nevratne redigovat misto ukladani do Vaultu (napr. @('PRIVATE_KEY','PASSWORD'))
+    IrreversibleCategories = @('PRIVATE_KEY')
+
+    # Rezimu prisne redakce (nevratna redakce tajemstvi a PII pro externi AI agenty bez DPA)
+    StrictRedactionByDefault  = $false
+    StrictRedactionCategories = @(
+        'PRIVATE_KEY', 'SECRET', 'CREDENTIAL', 'API_KEY', 'TOKEN', 'JWT', 'HIGH_ENTROPY',
+        'HASH', 'COOKIE', 'PERSONAL_ID', 'CARD', 'IBAN', 'BANK_ACC', 'TAX_ID', 'ORG_ID',
+        'PHONE', 'EMAIL', 'PERSON', 'DATA_BOX', 'ID_DOC', 'ADDRESS'
+    )
+
+    # Sifrovany Vault (DPAPI CurrentUser + volitelna passphrase); prazdne = %LOCALAPPDATA%\SecMask\Vaults
+    VaultDirectory        = ''
+    SessionTTLMinutes     = 480
+    AutoPurgeExpired      = $true
+
+    # Lokalni auditni log (JSONL bez citlivych hodnot pro prokazatelnost GDPR/NIS2); prazdne = %LOCALAPPDATA%\SecMask\Audit
+    AuditLogEnabled       = $true
+    AuditLogDirectory     = ''
+
+    # Limity a ochrana proti ReDoS
+    RegexTimeoutMs        = 500
+    MaxInputCharsForAI    = 12000
+    EntropyThreshold      = 4.2
+    EntropyMinLength      = 16
+
+    # Vlastni vyrazy, ktere se maji vzdy anonymizovat i bez Ollama (napr. nazvy internich projektu, klientu, domen)
+    CustomSensitiveTerms  = @()
+
+    # SOC / SIEM Allowlist - retezce, ktere se NIKDY nesmi anonymizovat, aby AI rozumela kontextu
+    PreservedPatterns     = @(
+        '^127\.0\.0\.1$',
+        '^0\.0\.0\.0$',
+        '^255\.255\.255\.255$',
+        '^::1$',
+        '^localhost$',
+        '^CVE-\d{4}-\d{4,}$',
+        '^T\d{4}(\.\d{3})?$',
+        '^(?:NT AUTHORITY\\(?:SYSTEM|LOCAL SERVICE|NETWORK SERVICE|ANONYMOUS LOGON)|BUILTIN\\(?:Administrators|Users))$',
+        '^(?:[a-z0-9-]+\.)*(?:microsoft|w3|schema|schemas\.microsoft|schemas\.openxmlformats|schemas\.xmlsoap|purl|github|githubusercontent|stackoverflow|powershellgallery|python|pypi|npmjs|ubuntu|debian|redhat|google|cloudflare|digicert|letsencrypt)\.(?:com|org|net)$'
+    )
+
+    # Interni domenove sufixy + bezne verejne TLD pro detekci domen v kodu, logu i beznych textech
+    InternalDomainSuffixes = @('local', 'internal', 'corp', 'lan', 'intra', 'ad', 'priv')
+    PublicDomainTlds       = @(
+        'cz', 'sk', 'eu', 'com', 'net', 'org', 'io', 'dev', 'ai', 'info', 'biz',
+        'uk', 'de', 'at', 'ch', 'nl', 'fr', 'es', 'it', 'us', 'ca', 'au',
+        'co', 'cloud', 'app', 'tech', 'gov', 'edu', 'me', 'tv', 'online', 'site'
+    )
+}
+'@
+$script:ModuleSourceText = @'
+param([string]$EmbeddedConfigText, [string]$LocalConfigPath)
+$script:EmbeddedConfigText = $EmbeddedConfigText
+$script:LocalConfigPath = $LocalConfigPath
+$script:ConfigPath = $null
+
+
+Add-Type -AssemblyName System.Security
+
+$script:VaultKdfIterations = 210000
+$script:VaultAclChecked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+function ConvertTo-PlainPassphrase {
+    # Passphrase prijima string i SecureString; prazdna hodnota = zadna passphrase
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        $Passphrase
+    )
+    if ($null -eq $Passphrase) { return $null }
+    if ($Passphrase -is [System.Security.SecureString]) {
+        if ($Passphrase.Length -eq 0) { return $null }
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Passphrase)
+        try {
+            return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        }
+        finally {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+    $s = [string]$Passphrase
+    if ([string]::IsNullOrEmpty($s)) { return $null }
+    return $s
+}
+
+function Test-HasPassphrase {
+    [CmdletBinding()]
+    param([AllowNull()]$Passphrase)
+    return ($null -ne (ConvertTo-PlainPassphrase -Passphrase $Passphrase))
+}
+
+function Assert-ValidSessionId {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId
+    )
+    if ($SessionId -notmatch '^[a-zA-Z0-9_-]{1,64}$') {
+        throw [System.ArgumentException]::new("Invalid SessionId '$SessionId'. Allowed characters: a-z, A-Z, 0-9, '_', '-' (max 64).")
+    }
+}
+
+function Invoke-VaultPbkdf2 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Password,
+        [Parameter(Mandatory)]
+        [byte[]]$Salt,
+        [Parameter(Mandatory)]
+        [int]$Iterations,
+        [Parameter(Mandatory)]
+        [ValidateSet('SHA256', 'SHA1')]
+        [string]$Hash
+    )
+    # Konstruktor s HashAlgorithmName existuje az od .NET Framework 4.7.2 (starsi Windows PowerShell 5.1 hosty maji jen SHA1)
+    $kdf = if ($Hash -eq 'SHA256') {
+        [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password, $Salt, $Iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    }
+    else {
+        [System.Security.Cryptography.Rfc2898DeriveBytes]::new($Password, $Salt, $Iterations)
+    }
+    try {
+        return $kdf.GetBytes(32)
+    }
+    finally {
+        $kdf.Dispose()
+    }
+}
+
+function New-VaultKdfInfo {
+    # Parametry PBKDF2 zapsane do obalky Vaultu; pri nedostupnosti SHA256 varianty se pouzije SHA1
+    [CmdletBinding()]
+    param()
+    $salt = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($salt) } finally { $rng.Dispose() }
+    $hash = 'SHA256'
+    try {
+        $null = Invoke-VaultPbkdf2 -Password 'probe' -Salt $salt -Iterations 1 -Hash SHA256
+    }
+    catch {
+        $hash = 'SHA1'
+    }
+    return [pscustomobject]@{
+        Kdf        = 'PBKDF2'
+        KdfHash    = $hash
+        Iterations = $script:VaultKdfIterations
+        Salt       = [Convert]::ToBase64String($salt)
+    }
+}
+
+function Get-VaultEntropyBytes {
+    # Vraci DPAPI entropii z passphrase: PBKDF2 pokud obalka obsahuje KDF parametry, jinak puvodni (v1) SHA256
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        $Passphrase,
+        $KdfInfo
+    )
+    $plain = ConvertTo-PlainPassphrase -Passphrase $Passphrase
+    if ($null -eq $plain) {
+        return $null
+    }
+    if ($null -ne $KdfInfo) {
+        return (Invoke-VaultPbkdf2 -Password $plain -Salt ([Convert]::FromBase64String([string]$KdfInfo.Salt)) -Iterations ([int]$KdfInfo.Iterations) -Hash ([string]$KdfInfo.KdfHash))
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $raw = [System.Text.Encoding]::UTF8.GetBytes("SecMask-Vault-v1:$plain")
+        try {
+            return $sha.ComputeHash($raw)
+        }
+        finally {
+            [Array]::Clear($raw, 0, $raw.Length)
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Initialize-MaskVaultDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory
+    )
+    if (-not (Test-Path -LiteralPath $VaultDirectory)) {
+        $null = New-Item -ItemType Directory -Path $VaultDirectory -Force -ErrorAction Stop
+    }
+    # ACL se vynucuje pri prvnim pouziti adresare v procesu (i u jiz existujiciho adresare); selhani je viditelne varovani
+    if ($script:VaultAclChecked.Contains($VaultDirectory)) { return }
+    try {
+        # Jen sekce Access: Get-Acl/Set-Acl pracuji i s vlastnikem a auditem a bez SeSecurityPrivilege selzou
+        $sections = [System.Security.AccessControl.AccessControlSections]::Access
+        $dirInfo = [System.IO.DirectoryInfo]::new($VaultDirectory)
+        $useExt = $null -eq $dirInfo.PSObject.Methods['GetAccessControl']
+        $acl = if ($useExt) { [System.IO.FileSystemAclExtensions]::GetAccessControl($dirInfo, $sections) } else { $dirInfo.GetAccessControl($sections) }
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($existing in @($acl.Access)) { $null = $acl.RemoveAccessRule($existing) }
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $identity,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            ([System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit),
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.SetAccessRule($rule)
+        if ($useExt) { [System.IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $acl) } else { $dirInfo.SetAccessControl($acl) }
+        $null = $script:VaultAclChecked.Add($VaultDirectory)
+    }
+    catch {
+        Write-Warning "Could not restrict ACL on vault directory '$VaultDirectory' to the current user: $($_.Exception.Message)"
+    }
+}
+
+function Enter-VaultSessionLock {
+    # Mutex per (adresar, session) v ramci prihlaseni uzivatele; opusteny mutex (spadly proces) se povazuje za ziskany
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory,
+        [int]$TimeoutSeconds = 30
+    )
+    Assert-ValidSessionId -SessionId $SessionId
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $id = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$($VaultDirectory.ToLowerInvariant())|$SessionId"))).Replace('-', '').Substring(0, 32) }
+    finally { $sha.Dispose() }
+    $mutex = [System.Threading.Mutex]::new($false, "Local\SecMask-$id")
+    try {
+        $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        $mutex.Dispose()
+        throw [System.TimeoutException]::new("Vault session '$SessionId' is locked by another SecMask process (waited ${TimeoutSeconds}s).")
+    }
+    return $mutex
+}
+
+function Exit-VaultSessionLock {
+    [CmdletBinding()]
+    param([AllowNull()]$Lock)
+    if ($null -eq $Lock) { return }
+    try { $Lock.ReleaseMutex() } catch [System.ApplicationException] { Write-Verbose 'Vault lock was not owned by this thread.' }
+    $Lock.Dispose()
+}
+
+function Get-VaultFilePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory
+    )
+    Assert-ValidSessionId -SessionId $SessionId
+    return (Join-Path $VaultDirectory "$SessionId.vault.json")
+}
+
+function Protect-VaultPayload {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [hashtable]$Payload,
+        [AllowNull()]
+        $Passphrase,
+        $KdfInfo
+    )
+    $json = $Payload | ConvertTo-Json -Depth 10 -Compress
+    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $entropy = Get-VaultEntropyBytes -Passphrase $Passphrase -KdfInfo $KdfInfo
+    try {
+        $cipherBytes = [System.Security.Cryptography.ProtectedData]::Protect(
+            $plainBytes,
+            $entropy,
+            [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+        )
+        return [Convert]::ToBase64String($cipherBytes)
+    }
+    finally {
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+        if ($null -ne $entropy) {
+            [Array]::Clear($entropy, 0, $entropy.Length)
+        }
+    }
+}
+
+function Unprotect-VaultPayload {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$EncryptedBase64,
+        [AllowNull()]
+        $Passphrase,
+        $KdfInfo
+    )
+    $cipherBytes = [Convert]::FromBase64String($EncryptedBase64)
+    $entropy = Get-VaultEntropyBytes -Passphrase $Passphrase -KdfInfo $KdfInfo
+    $plainBytes = $null
+    try {
+        try {
+            $plainBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                $cipherBytes,
+                $entropy,
+                [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+            )
+        }
+        catch {
+            throw [System.Security.SecurityException]::new(
+                "Failed to decrypt Vault payload. Verify current Windows user context and passphrase (if used).",
+                $_.Exception
+            )
+        }
+        $json = [System.Text.Encoding]::UTF8.GetString($plainBytes)
+        return ($json | ConvertFrom-Json)
+    }
+    finally {
+        if ($null -ne $plainBytes) {
+            [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+        }
+        if ($null -ne $entropy) {
+            [Array]::Clear($entropy, 0, $entropy.Length)
+        }
+    }
+}
+
+function New-SessionMemoryState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [Parameter(Mandatory)]
+        [string]$TokenFormat,
+        [int]$TTLMinutes = 480
+    )
+    $now = [DateTimeOffset]::UtcNow
+    return [pscustomobject]@{
+        SessionId       = $SessionId
+        TokenFormat     = $TokenFormat
+        CreatedAtUtc    = $now.ToString('o')
+        ExpiresAtUtc    = $now.AddMinutes($TTLMinutes).ToString('o')
+        Counters        = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        TokenToEntry    = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+        LookupKeyToToken = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        RedactedCount   = 0
+    }
+}
+
+function Convert-PayloadToSessionState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $Envelope,
+        [Parameter(Mandatory)]
+        $DecryptedPayload
+    )
+    $state = [pscustomobject]@{
+        SessionId        = [string]$Envelope.SessionId
+        TokenFormat      = [string]$Envelope.TokenFormat
+        CreatedAtUtc     = [string]$Envelope.CreatedAtUtc
+        ExpiresAtUtc     = [string]$Envelope.ExpiresAtUtc
+        Counters         = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        TokenToEntry     = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+        LookupKeyToToken = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        RedactedCount    = [int]($DecryptedPayload.RedactedCount)
+    }
+
+    if ($null -ne $DecryptedPayload.Counters) {
+        foreach ($prop in $DecryptedPayload.Counters.PSObject.Properties) {
+            $state.Counters[$prop.Name] = [int]$prop.Value
+        }
+    }
+
+    if ($null -ne $DecryptedPayload.Mappings) {
+        foreach ($item in @($DecryptedPayload.Mappings)) {
+            $entry = [pscustomobject]@{
+                Token        = [string]$item.Token
+                Category     = [string]$item.Category
+                Original     = [string]$item.Original
+                CanonicalKey = [string]$item.CanonicalKey
+                Source       = [string]$item.Source
+            }
+            $state.TokenToEntry[$entry.Token] = $entry
+            $state.LookupKeyToToken[$entry.CanonicalKey] = $entry.Token
+        }
+    }
+
+    return $state
+}
+
+function Save-MaskVaultSession {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $SessionState,
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory,
+        [AllowNull()]
+        $Passphrase
+    )
+    Initialize-MaskVaultDirectory -VaultDirectory $VaultDirectory
+    $filePath = Get-VaultFilePath -SessionId $SessionState.SessionId -VaultDirectory $VaultDirectory
+    $tempPath = "$filePath.tmp.$PID"
+
+    $countersObj = @{}
+    foreach ($kv in $SessionState.Counters.GetEnumerator()) {
+        $countersObj[$kv.Key] = $kv.Value
+    }
+
+    $mappingsList = [System.Collections.Generic.List[object]]::new()
+    foreach ($kv in $SessionState.TokenToEntry.GetEnumerator()) {
+        $mappingsList.Add(@{
+            Token        = $kv.Value.Token
+            Category     = $kv.Value.Category
+            Original     = $kv.Value.Original
+            CanonicalKey = $kv.Value.CanonicalKey
+            Source       = $kv.Value.Source
+        })
+    }
+
+    $payload = @{
+        RedactedCount = $SessionState.RedactedCount
+        Counters      = $countersObj
+        Mappings      = @($mappingsList)
+    }
+
+    $hasPassphrase = Test-HasPassphrase -Passphrase $Passphrase
+    $kdfInfo = if ($hasPassphrase) { New-VaultKdfInfo } else { $null }
+    $encryptedBlob = Protect-VaultPayload -Payload $payload -Passphrase $Passphrase -KdfInfo $kdfInfo
+    $envelope = [ordered]@{
+        SchemaVersion    = 2
+        SessionId        = $SessionState.SessionId
+        TokenFormat      = $SessionState.TokenFormat
+        CreatedAtUtc     = $SessionState.CreatedAtUtc
+        ExpiresAtUtc     = $SessionState.ExpiresAtUtc
+        PassphraseLocked = $hasPassphrase
+        MappingCount     = $SessionState.TokenToEntry.Count
+        RedactedCount    = $SessionState.RedactedCount
+    }
+    if ($hasPassphrase) {
+        $envelope['Kdf'] = $kdfInfo.Kdf
+        $envelope['KdfHash'] = $kdfInfo.KdfHash
+        $envelope['Iterations'] = $kdfInfo.Iterations
+        $envelope['Salt'] = $kdfInfo.Salt
+    }
+    $envelope['EncryptedPayload'] = $encryptedBlob
+
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $envelopeJson = $envelope | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($tempPath, $envelopeJson, $utf8NoBom)
+    Move-Item -LiteralPath $tempPath -Destination $filePath -Force -ErrorAction Stop
+    return $filePath
+}
+
+function Read-MaskVaultSession {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory,
+        [AllowNull()]
+        $Passphrase,
+        [switch]$AllowExpired
+    )
+    $filePath = Get-VaultFilePath -SessionId $SessionId -VaultDirectory $VaultDirectory
+    if (-not (Test-Path -LiteralPath $filePath)) {
+        throw [System.IO.FileNotFoundException]::new("Vault session '$SessionId' does not exist at '$filePath'.")
+    }
+
+    $rawJson = [System.IO.File]::ReadAllText($filePath, [System.Text.Encoding]::UTF8)
+    $envelope = $rawJson | ConvertFrom-Json
+
+    if (-not $AllowExpired) {
+        $expiresAt = [DateTimeOffset]::Parse($envelope.ExpiresAtUtc, [System.Globalization.CultureInfo]::InvariantCulture)
+        if ([DateTimeOffset]::UtcNow -gt $expiresAt) {
+            throw [System.TimeoutException]::new("Vault session '$SessionId' expired at $($envelope.ExpiresAtUtc).")
+        }
+    }
+
+    # Obalka v1 nema KDF parametry (puvodni SHA256 odvozeni); v2 nese sul a pocet iteraci PBKDF2
+    $kdfInfo = $null
+    if ($null -ne $envelope.PSObject.Properties['Kdf']) {
+        $kdfInfo = [pscustomobject]@{ Salt = $envelope.Salt; Iterations = $envelope.Iterations; KdfHash = $envelope.KdfHash }
+    }
+
+    $decrypted = Unprotect-VaultPayload -EncryptedBase64 $envelope.EncryptedPayload -Passphrase $Passphrase -KdfInfo $kdfInfo
+    return (Convert-PayloadToSessionState -Envelope $envelope -DecryptedPayload $decrypted)
+}
+
+function Remove-VaultFileSecurely {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$FilePath
+    )
+    if (Test-Path -LiteralPath $FilePath) {
+        # Best-effort: na SSD/journalovanych FS prepis nezarucuje fyzicke zmizeni dat; skutecnou ochranou je DPAPI sifrovani obsahu
+        $len = (Get-Item -LiteralPath $FilePath).Length
+        if ($len -gt 0) {
+            $zeros = New-Object byte[] $len
+            [System.IO.File]::WriteAllBytes($FilePath, $zeros)
+        }
+        Remove-Item -LiteralPath $FilePath -Force
+        return $true
+    }
+    return $false
+}
+
+function Clear-ExpiredMaskVaults {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$VaultDirectory
+    )
+    if (-not (Test-Path -LiteralPath $VaultDirectory)) {
+        return 0
+    }
+    $removed = 0
+    $now = [DateTimeOffset]::UtcNow
+    foreach ($file in @(Get-ChildItem -LiteralPath $VaultDirectory -Filter '*.vault.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $envObj = ([System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+            $exp = [DateTimeOffset]::Parse($envObj.ExpiresAtUtc, [System.Globalization.CultureInfo]::InvariantCulture)
+            if ($now -gt $exp) {
+                if (Remove-VaultFileSecurely -FilePath $file.FullName) {
+                    $removed++
+                }
+            }
+        }
+        catch {
+            Write-Verbose "Skipping vault cleanup check for '$($file.Name)': $($_.Exception.Message)"
+        }
+    }
+    return $removed
+}
+
+function Write-MaskAuditLog {
+    # Zapisuje bezpecnostni auditni zaznam (JSONL) bez jakychkoli citlivych hodnot pro GDPR/NIS2 prokazatelnost
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Action,
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [hashtable]$Config,
+        [string]$TokenFormat,
+        [int]$ReplacedCount = 0,
+        [int]$UniqueTokens = 0,
+        [int]$RedactedCount = 0,
+        [bool]$LocalAIUsed = $false,
+        [bool]$StrictRedaction = $false,
+        [hashtable]$CategoriesSummary
+    )
+    if ($null -eq $Config -or -not ($Config.ContainsKey('AuditLogEnabled') -and [bool]$Config.AuditLogEnabled)) { return }
+    $auditDir = if ($Config.ContainsKey('AuditLogDirectory') -and -not [string]::IsNullOrWhiteSpace([string]$Config.AuditLogDirectory)) {
+        [string]$Config.AuditLogDirectory
+    }
+    else {
+        Join-Path $env:LOCALAPPDATA 'SecMask\Audit'
+    }
+    try {
+        Initialize-MaskVaultDirectory -VaultDirectory $auditDir
+        $logPath = Join-Path $auditDir 'secmask-audit.jsonl'
+        $entry = [ordered]@{
+            TimestampUtc      = [DateTimeOffset]::UtcNow.ToString('o')
+            Action            = $Action
+            SessionId         = $SessionId
+            User              = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            Host              = $env:COMPUTERNAME
+            TokenFormat       = $TokenFormat
+            ReplacedCount     = $ReplacedCount
+            UniqueTokens      = $UniqueTokens
+            RedactedCount     = $RedactedCount
+            LocalAIUsed       = $LocalAIUsed
+            StrictRedaction   = $StrictRedaction
+            CategoriesSummary = if ($CategoriesSummary) { $CategoriesSummary } else { @{} }
+        }
+        $line = ($entry | ConvertTo-Json -Depth 4 -Compress) + [Environment]::NewLine
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $lock = Enter-VaultSessionLock -SessionId 'audit-log' -VaultDirectory $auditDir
+        try {
+            [System.IO.File]::AppendAllText($logPath, $line, $utf8NoBom)
+        }
+        finally {
+            Exit-VaultSessionLock -Lock $lock
+        }
+    }
+    catch {
+        Write-Warning "Failed to write SecMask audit log: $($_.Exception.Message)"
+    }
+}
+
+
+
+function Get-ShannonEntropy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$InputString
+    )
+    if ([string]::IsNullOrEmpty($InputString)) {
+        return 0.0
+    }
+    $counts = @{}
+    $len = $InputString.Length
+    for ($i = 0; $i -lt $len; $i++) {
+        $ch = $InputString[$i]
+        if ($counts.ContainsKey($ch)) {
+            $counts[$ch]++
+        }
+        else {
+            $counts[$ch] = 1
+        }
+    }
+    [double]$entropy = 0.0
+    foreach ($count in $counts.Values) {
+        [double]$p = $count / [double]$len
+        $entropy -= $p * [Math]::Log($p, 2.0)
+    }
+    return $entropy
+}
+
+function Test-HasSecretCharacterDiversity {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Value
+    )
+    $hasLower = $Value -cmatch '[a-z]'
+    $hasUpper = $Value -cmatch '[A-Z]'
+    $hasDigit = $Value -match '\d'
+    $hasSymbol = $Value -match '[+/=_~!#$%^&*@?-]'
+
+    $classes = ([int]$hasLower) + ([int]$hasUpper) + ([int]$hasDigit) + ([int]$hasSymbol)
+    if ($classes -lt 2) {
+        return $false
+    }
+    # Ciste pismenne identifikatory (bez cislic a specialnich znaku) potrebuji vyssi delku
+    if (-not $hasDigit -and -not $hasSymbol -and $Value.Length -lt 28) {
+        return $false
+    }
+    return $true
+}
+
+function Find-HighEntropyCandidates {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Text,
+        [double]$Threshold = 4.2,
+        [int]$MinLength = 16,
+        [int]$RegexTimeoutMs = 500
+    )
+
+    $results = [System.Collections.Generic.List[object]]::new()
+    $timeout = [timespan]::FromMilliseconds($RegexTimeoutMs)
+
+    # Hleda potencialni tokeny/hesla v uvozovkach nebo po '=' ci ':' bez mezer
+    $patterns = @(
+        [pscustomobject]@{
+            Regex = [regex]::new('["'']([A-Za-z0-9+/=._~!#$%^&*@?-]{16,256})["'']', [System.Text.RegularExpressions.RegexOptions]::None, $timeout)
+        },
+        [pscustomobject]@{
+            Regex = [regex]::new('(?:=|:)\s*([A-Za-z0-9+/=._~!#$%^&*@?-]{20,256})(?=\s|$|;|,|&)', [System.Text.RegularExpressions.RegexOptions]::None, $timeout)
+        }
+    )
+
+    foreach ($p in $patterns) {
+        try {
+            # @() vynuti vyhodnoceni vsech shod uvnitr try (MatchCollection je lenive vyhodnocovana)
+            $found = @($p.Regex.Matches($Text))
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            Write-Warning "Entropy candidate regex timed out; skipping partial scan."
+            continue
+        }
+
+        foreach ($m in $found) {
+            if ($m.Groups.Count -lt 2) { continue }
+            $grp = $m.Groups[1]
+            $val = $grp.Value
+            if ($val.Length -lt $MinLength) { continue }
+
+            # Ignorovat bezne cesty, URL, tokeny SecMask, MIME typy a ISO casove znacky
+            if ($val -match '^(?:https?://|[A-Za-z]:\\|/|ANON_|anon_|REDACTED_|\[\[ANON:|\[\[REDACTED:)') { continue }
+            if ($val -match '^(?:application|text|image|audio|video)/[A-Za-z0-9.+-]+$') { continue }
+            if ($val -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}') { continue }
+
+            # Ignorovat bezne programove identifikatory (camelCase, PascalCase, snake_case, kebab-case, teckovane namespace)
+            if ($val -cmatch '^[a-z]+(?:[A-Z][a-z]+)+$') { continue }
+            if ($val -cmatch '^[A-Z][a-z]+(?:[A-Z][a-z]+)+$') { continue }
+            if ($val -cmatch '^[a-z]+(?:[-_][a-z]+)+$') { continue }
+            if ($val -cmatch '^[A-Z]+(?:_[A-Z]+)+$') { continue }
+            if ($val -match '^[A-Za-z_]+\.[A-Za-z_.]+$' -and $val -notmatch '\d') { continue }
+
+            if (-not (Test-HasSecretCharacterDiversity -Value $val)) { continue }
+
+            $ent = Get-ShannonEntropy -InputString $val
+            if ($ent -ge $Threshold) {
+                $results.Add([pscustomobject]@{
+                    Start    = $grp.Index
+                    Length   = $grp.Length
+                    Value    = $val
+                    Category = 'HIGH_ENTROPY'
+                    Priority = 85
+                    Source   = 'Entropy'
+                })
+            }
+        }
+    }
+
+    return ,$results
+}
+
+
+
+# Soubor je zamerne cisty ASCII: ceska diakritika v regexech je zapsana jako \uXXXX,
+# takze detekce nezavisi na kodovani souboru (Windows PowerShell 5.1 cte soubory bez BOM jako ANSI).
+$script:CzUpperClass = 'A-Z\u00C1\u010C\u010E\u00C9\u011A\u00CD\u0147\u00D3\u0158\u0160\u0164\u00DA\u016E\u00DD\u017D'
+$script:CzLowerClass = 'a-z\u00E1\u010D\u010F\u00E9\u011B\u00ED\u0148\u00F3\u0159\u0161\u0165\u00FA\u016F\u00FD\u017E'
+
+$script:DetectorRulesCache = @{}
+
+function Expand-CzClasses {
+    param([string]$Pattern)
+    return $Pattern.Replace('{UP}', $script:CzUpperClass).Replace('{LOW}', $script:CzLowerClass)
+}
+
+function Get-DetectorRules {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    # Pravidla vcetne zkompilovanych regexu se stavi jednou pro kazdou kombinaci domen a timeoutu
+    $cacheKey = '{0}|{1}|{2}' -f (@($Config.InternalDomainSuffixes) -join ','), (@($Config.PublicDomainTlds) -join ','), [int]$Config.RegexTimeoutMs
+    if ($script:DetectorRulesCache.ContainsKey($cacheKey)) {
+        return $script:DetectorRulesCache[$cacheKey]
+    }
+    $timeout = [timespan]::FromMilliseconds([int]$Config.RegexTimeoutMs)
+
+    $internalList = @($Config.InternalDomainSuffixes | ForEach-Object { [regex]::Escape($_) })
+    $publicList = @($Config.PublicDomainTlds | ForEach-Object { [regex]::Escape($_) })
+    $allTlds = @($internalList + $publicList) | Select-Object -Unique
+    $internalGroup = if ($internalList.Count -gt 0) { $internalList -join '|' } else { 'local|internal|corp' }
+    $allTldGroup = if ($allTlds.Count -gt 0) { $allTlds -join '|' } else { 'local|internal|corp|cz|sk|com|net|org' }
+
+    # Pravidla razena dle priority (nizsi cislo = vyssi priorita pri prekryvu spanu)
+    $rules = @(
+        # --- 1. KRYPTOGRAFIE, KLICE A TAJEMSTVI ---
+        [pscustomobject]@{
+            Name       = 'PrivateKeyBlock'
+            Category   = 'PRIVATE_KEY'
+            Priority   = 5
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::Singleline
+            Pattern    = '-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----'
+        },
+        [pscustomobject]@{
+            Name       = 'PuttyPrivateKey'
+            Category   = 'PRIVATE_KEY'
+            Priority   = 5
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::Singleline
+            Pattern    = 'PuTTY-User-Key-File-\d+:[\s\S]+?Private-MAC:\s*[0-9a-fA-F]+'
+        },
+        [pscustomobject]@{
+            Name       = 'JWT'
+            Category   = 'JWT'
+            Priority   = 10
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CloudProviderKey'
+            Category   = 'API_KEY'
+            Priority   = 12
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\b(?:(?:AKIA|ASIA|AROA|AIDA)[A-Z0-9]{16}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:hf|npm)_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hvs\.[A-Za-z0-9_-]{20,}|dapi[0-9a-f]{32}|(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{16,}|sk-[A-Za-z0-9_-]{20,})\b'
+        },
+        [pscustomobject]@{
+            Name       = 'WebhookSecretUrl'
+            Category   = 'TOKEN'
+            Priority   = 13
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = 'https://(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+|discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+)'
+        },
+        [pscustomobject]@{
+            Name       = 'AwsArn'
+            Category   = 'AWS_ARN'
+            Priority   = 14
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\barn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:[^\s"''<>|;]+'
+        },
+        [pscustomobject]@{
+            Name       = 'NtlmOrKerberosHash'
+            Category   = 'HASH'
+            Priority   = 16
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?:\$krb5(?:tgs|asrep|pa)\$[^\s"''<>]+|\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b)'
+        },
+        [pscustomobject]@{
+            Name       = 'HttpSessionCookie'
+            Category   = 'COOKIE'
+            Priority   = 17
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:JSESSIONID|PHPSESSID|ASP\.NET_SessionId|connect\.sid|_session_id)=([A-Za-z0-9._~+/-]{12,})'
+        },
+        [pscustomobject]@{
+            Name       = 'BearerOrAuthHeader'
+            Category   = 'TOKEN'
+            Priority   = 15
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '(?:["'']?(?:Authorization|X-Api-Key|X-Auth-Token|Api-Key)["'']?\s*[:=]\s*["'']?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?|Bearer\s+)([A-Za-z0-9._~+/=-]{10,})'
+        },
+        [pscustomobject]@{
+            Name       = 'UrlCredentials'
+            Category   = 'CREDENTIAL'
+            Priority   = 18
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b[a-z][a-z0-9+.-]{1,15}://([^\s/@:]+:[^\s/@]+)@'
+        },
+        [pscustomobject]@{
+            Name       = 'UrlQuerySecret'
+            Category   = 'SECRET'
+            Priority   = 19
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '[?&](?:token|access_token|refresh_token|api_?key|apikey|secret|password|pwd|sig|sas|auth|code)=([^&\s#"'']{6,})'
+        },
+        [pscustomobject]@{
+            Name       = 'ConnectionStringSecret'
+            Category   = 'SECRET'
+            Priority   = 20
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:Password|Pwd|Secret|ApiKey|AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*([^;\r\n"''\s]{3,})'
+        },
+        [pscustomobject]@{
+            Name       = 'CodeSecretAssignment'
+            Category   = 'SECRET'
+            Priority   = 22
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            # Podporuje bezne prirazeni v kodu i JSON ("password": "...") vcetne camelCase nazvu ($botToken, dbPassword, clientSecretValue)
+            Pattern    = '["'']?\b(?:[a-z0-9_]*?(?:password|passwd|pwd|secret|api_?key|access_?key|private_?key|credential|token)|(?:[a-z0-9_]*_)?pat\b)[a-z0-9_]*["'']?\s*[:=]\s*["'']([^"''\r\n]{3,})["'']'
+        },
+        [pscustomobject]@{
+            Name       = 'TelegramBotToken'
+            Category   = 'API_KEY'
+            Priority   = 12
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![\w:])\d{8,10}:[A-Za-z0-9_-]{35}(?![\w-])'
+        },
+        [pscustomobject]@{
+            Name       = 'ChatOrUserIdAssignment'
+            Category   = 'CHAT_ID'
+            Priority   = 26
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            # Telegram/Slack/Discord ID chatu ci uzivatele v kodu a konfiguraci (chat_id = 123, "chatId": "-100123")
+            Pattern    = '["'']?\b[a-z0-9_]*(?:chat|channel|guild|telegram_?user)_?id["'']?\s*[:=]\s*["'']?(-?\d{5,})'
+        },
+        [pscustomobject]@{
+            Name       = 'EnvOrYamlSecretAssignment'
+            Category   = 'SECRET'
+            Priority   = 23
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::Multiline
+            # \r?$ : v Multiline modu .NET `$` odpovida jen pred \n, takze u CRLF textu (schranka, soubory z Windows) by pravidlo selhalo
+            Pattern    = '^[ \t]*(?:export\s+)?[A-Z0-9_]*?(?:PASSWORD|PASSWD|PWD|SECRET|API_?KEY|ACCESS_?KEY|AUTH_?TOKEN|CLIENT_?SECRET|ACCESS_?TOKEN|PRIVATE_?KEY|CONNECTION_?STRING)[A-Z0-9_]*[ \t]*[:=][ \t]*([^\s#$(\[{<"''][^\r\n#]*?)(?=[ \t]*(?:#[^\r\n]*)?\r?$)'
+        },
+        [pscustomobject]@{
+            Name       = 'PasswordInProse'
+            Category   = 'SECRET'
+            Priority   = 24
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:heslo|password|passwd|pwd|pass|pin)\s*(?:je|is|jest|=|:)\s*["'']?([^\s"'',;]{4,64})'
+        },
+        [pscustomobject]@{
+            Name       = 'CliPasswordArgument'
+            Category   = 'SECRET'
+            Priority   = 24
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            # Hodnoty zacinajici $, %, ( nebo - jsou promenne / dalsi prepinace, ne heslo
+            Pattern    = '(?<![\w-])(?:--?password|--?passwd|--?pwd|--pass|-pw|/password|/pass|/pwd)(?:\s+|[:=])["'']?(?![$%(-])([^\s"'']{3,64})'
+        },
+        [pscustomobject]@{
+            Name       = 'NetUsePassword'
+            Category   = 'SECRET'
+            Priority   = 24
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\bnet(?:\.exe)?\s+use\s+(?:[A-Za-z]:\s+|\*\s+)?(?:\\\\\S+\s+)?(?:/user:\S+\s+)?(?![\\/*])([^\s/"'']{4,64})'
+        },
+
+        # --- 2. IDENTITY, E-MAILY, SID, UZIVATELE ---
+        [pscustomobject]@{
+            Name       = 'EmailOrUPN'
+            Category   = 'EMAIL'
+            Priority   = 28
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'WindowsSID'
+            Category   = 'SID'
+            Priority   = 30
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\bS-1-5-\d+(?:-\d+)+\b'
+        },
+        [pscustomobject]@{
+            Name       = 'SshUserAtHost'
+            Category   = 'USER'
+            Priority   = 27
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            # Zachyti user@host v prikazech ssh/scp/sftp/rsync i komentar verejneho klice (ssh-rsa AAAA... user@host)
+            Pattern    = '\b(?:ssh|scp|sftp|rsync)\b[^\r\n]*?(?<![\w.@-])([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?=[\s:,;]|$)'
+        },
+        [pscustomobject]@{
+            Name       = 'WindowsUserPath'
+            Category   = 'USER'
+            Priority   = 32
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b[A-Z]:\\Users\\(?!(?:Public|Default|Default User|All Users)(?:\\|$|"|''|\s))([^\\/:*?"<>|\r\n]+)'
+        },
+        [pscustomobject]@{
+            Name       = 'UnixHomePath'
+            Category   = 'USER'
+            Priority   = 33
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![A-Za-z0-9_])/(?:home|Users|mnt/[a-z]/Users)/([^/\s"''<>|]+)'
+        },
+        [pscustomobject]@{
+            Name       = 'UncHost'
+            Category   = 'HOST'
+            Priority   = 34
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\\\\([A-Za-z0-9.-]{2,64})\\[A-Za-z0-9$._-]+'
+        },
+        [pscustomobject]@{
+            Name       = 'WindowsDomainUser'
+            Category   = 'USER'
+            Priority   = 35
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '(?:^|[\s=:''"(,])(?!(?:Windows|System32|SysWOW64|Program Files|Users|Temp|Etc|src|Config|Private|UI|tests)\\)(?<!\bNT )([A-Za-z0-9._-]{2,20}\\[A-Za-z0-9._$-]{2,32})(?=$|[\s;,'')"\]])'
+        },
+        [pscustomobject]@{
+            Name       = 'WindowsQuotedLocalFilePath'
+            Category   = 'PATH'
+            Priority   = 36
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '["'']([A-Z]:\\(?!(?:Windows\\(?:System32|SysWOW64)|Users\\))[^\\/:*?"<>|\r\n"''\s][^\\/:*?"<>|\r\n"'']*)["'']'
+        },
+        [pscustomobject]@{
+            Name       = 'WindowsLocalFilePath'
+            Category   = 'PATH'
+            Priority   = 37
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b[A-Z]:\\(?!(?:Windows\\(?:System32|SysWOW64)|Users\\))[^\\/:*?"<>|\r\n"''\s;,)]+(?:\\[^\\/:*?"<>|\r\n"''\s;,)]+)*'
+        },
+
+        # --- 3. SITE, IP, MAC, DOMENY ---
+        [pscustomobject]@{
+            Name       = 'IPv4Address'
+            Category   = 'IPV4'
+            Priority   = 40
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])'
+        },
+        [pscustomobject]@{
+            Name       = 'IPv6Address'
+            Category   = 'IPV6'
+            Priority   = 42
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            # Podporuje plnou i zkracenou (::) IPv6, ale ignoruje casova razitka typu 06:10:00
+            Pattern    = '(?<![:0-9a-fA-F])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){0,5}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?<!\])::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|::ffff:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![:0-9a-fA-F])'
+        },
+        [pscustomobject]@{
+            Name       = 'MacAddress'
+            Category   = 'MAC'
+            Priority   = 44
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'InternalFQDN'
+            Category   = 'HOST'
+            Priority   = 45
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = "(?<![A-Za-z0-9-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:$internalGroup)(?![A-Za-z0-9_.-])"
+        },
+        [pscustomobject]@{
+            Name       = 'ContextualHostLabel'
+            Category   = 'HOST'
+            Priority   = 46
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:Hostname|ComputerName|Workstation|MachineName|Host|Server|Node)\s*[:=]\s*["'']?([A-Za-z][A-Za-z0-9_-]{2,40})(?=$|[\s"'',;)\]}])'
+        },
+        [pscustomobject]@{
+            Name       = 'DomainOrFqdn'
+            Category   = 'DOMAIN'
+            Priority   = 47
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = "(?<![A-Za-z0-9-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:$allTldGroup)(?![A-Za-z0-9_.-])"
+        },
+
+        # --- 4. BEZNE TEXTY, WORD, E-MAILY, FINANCNI & OSOBNI PII (BEZ NUTNOSTI OLLAMY) ---
+        [pscustomobject]@{
+            Name       = 'IBAN'
+            Category   = 'IBAN'
+            Priority   = 50
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?:\s?[A-Z0-9]){10,28}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechBankAccount'
+            Category   = 'BANK_ACC'
+            Priority   = 51
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![\d/])(?:\d{1,6}-\d{2,10}|\d{6,10})/\d{4}(?![\d/])'
+        },
+        [pscustomobject]@{
+            Name       = 'ContextualCzechBankAccount'
+            Category   = 'BANK_ACC'
+            Priority   = 51
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:\u00FA\u010Det|ucet|\u010D\.?\s*\u00FA\.?|bankovn[\u00EDi]\s+\u00FA\u010Det)\s*[:.]?\s*((?:\d{1,6}-)?\d{2,10}/\d{4})(?![\d/])'
+        },
+        [pscustomobject]@{
+            Name       = 'CreditCardNumber'
+            Category   = 'CARD'
+            Priority   = 52
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<!\d)(?:\d{4}[-\s]){3}\d{4}(?!\d)'
+        },
+        [pscustomobject]@{
+            Name       = 'CreditCardPlain'
+            Category   = 'CARD'
+            Priority   = 52
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            # Souvisle cislo bez oddelovacu se bere jako karta jen pri platnem Luhnove souctu (viz Test-CandidatePostFilter)
+            Pattern    = '(?<![\d/-])(?<!\d\.)\d{13,19}(?!\d|[/-]\d|\.\d)'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechBirthNumber'
+            Category   = 'PERSONAL_ID'
+            Priority   = 53
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![\d/])\d{2}(?:0[1-9]|1[0-2]|5[1-9]|6[0-2])(?:0[1-9]|[12]\d|3[01])/\d{3,4}(?![\d/])'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechBirthNumberPlain'
+            Category   = 'PERSONAL_ID'
+            Priority   = 53
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            # 10 cislic bez lomitka: jen platne datum a delitelnost 11 (viz Test-CandidatePostFilter)
+            Pattern    = '(?<![\d/-])(?<!\d\.)\d{10}(?!\d|[/-]\d|\.\d)'
+        },
+        [pscustomobject]@{
+            Name       = 'VatOrTaxId'
+            Category   = 'TAX_ID'
+            Priority   = 54
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\b(?:CZ|SK)\d{8,10}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechCompanyId'
+            Category   = 'ORG_ID'
+            Priority   = 54
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\bI\u010CO?\s*[:.]?\s*(\d{8})\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechDataBoxId'
+            Category   = 'DATA_BOX'
+            Priority   = 54
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:datov(?:\u00E1|a)\s+schr(?:\u00E1|a)nka|ISDS|ID\s*DS)\s*[:.]?\s*([a-z0-9]{7})\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechIdCardOrPassport'
+            Category   = 'ID_DOC'
+            Priority   = 54
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:\u010D\.?\s*OP|c\.?\s*OP|\u010D\u00EDslo\s+OP|cislo\s+OP|ob\u010Dansk\u00FD\s+pr\u016Fkaz|obcansky\s+prukaz|\u010D\u00EDslo\s+pasu|cislo\s+pasu|cestovn\u00ED\s+pas|cestovni\s+pas)\s*[:.]?\s*([A-Z0-9]{6,10})\b'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechPostalAddress'
+            Category   = 'ADDRESS'
+            Priority   = 59
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '\b([{UP}][{LOW}]{2,30}(?:\s+[{UP}{LOW}]{2,25}){0,3}\s+\d{1,4}(?:/\d{1,4}[a-zA-Z]?)?,\s*\d{3}\s?\d{2}\s+[{UP}][{LOW}]{2,30}(?:\s+\d{1,2})?)\b'
+        },
+        [pscustomobject]@{
+            Name       = 'InternationalPhone'
+            Category   = 'PHONE'
+            Priority   = 55
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<!\w)(?:\+|00[1-9])(?:420|421|49|43|48|44|33|1|\d{1,3})[\s.-]?(?:\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}\b'
+        },
+        [pscustomobject]@{
+            Name       = 'ContextualPhone'
+            Category   = 'PHONE'
+            Priority   = 56
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            Pattern    = '\b(?:tel\.?|telefon|mobil|phone|gsm)\s*[:.]?\s*(\+?\d[\d\s.-]{7,14}\d)\b(?![:/]\d)'
+        },
+        [pscustomobject]@{
+            Name       = 'CzechLocalPhone'
+            Category   = 'PHONE'
+            Priority   = 56
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '(?<![\w+/.-])[67]\d{2}[ .-]\d{3}[ .-]\d{3}(?!\d|[/.-]\d)'
+        },
+        [pscustomobject]@{
+            Name       = 'CompanyLegalEntity'
+            Category   = 'ORG'
+            Priority   = 57
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '\b((?:[{UP}0-9][{UP}{LOW}0-9&.\-]{0,25}\s+){1,4}(?:s\.\s*r\.\s*o\.|a\.\s*s\.|spol\.\s*s\s*r\.\s*o\.|v\.\s*o\.\s*s\.|k\.\s*s\.|z\.\s*s\.|o\.\s*p\.\s*s\.|GmbH|Ltd\.?|LLC|Inc\.?|Corp\.?|AG|SE))'
+        },
+        [pscustomobject]@{
+            Name       = 'ContextualEmailHeaderOrLabel'
+            Category   = 'PERSON'
+            Priority   = 58
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '(?i)\b(?:Od|Komu|Kopie|P\u0159\u00EDjemce|Prijemce|Odes\u00EDlatel|Odesilatel|\u0158e\u0161itel|Resitel|From|To|Cc|Autor|Author|Jm\u00E9no|Jmeno|Name|Kontakt|Contact|Analytik|Analyst|Reporter|Assignee|Owner)\s*:\s*(?-i)(?:(?:Ing\.|Mgr\.|Bc\.|JUDr\.|MUDr\.|RNDr\.|PhDr\.|Dr\.)\s+)?([{UP}][{LOW}]{1,25}(?:\s+[{UP}][{LOW}]{1,25}){1,2})'
+        },
+        [pscustomobject]@{
+            Name       = 'ContextualOrgOrProjectLabel'
+            Category   = 'ORG'
+            Priority   = 58
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '(?i)\b(?:Klient|Z\u00E1kazn\u00EDk|Zakaznik|Client|Customer|Spole\u010Dnost|Spolecnost|Firma|Company|Dodavatel|Vendor|Projekt|Project)\s*:\s*(?-i)([{UP}0-9][^\r\n,;|]{2,60}?)(?=$|\r|\n|,|;|\|)'
+        },
+        [pscustomobject]@{
+            Name       = 'GreetingPersonName'
+            Category   = 'PERSON'
+            Priority   = 59
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '(?:(?:Dobr\u00FD den|Dobry den|Ahoj|\u010Cau|Cau|Zdrav\u00EDm|Zdravim|Dear|Hello|Hi)(?:\s+(?:pane|pan\u00ED|pani|kolego))?|V\u00E1\u017Een\u00FD pane|Vazeny pane|V\u00E1\u017Een\u00E1 pan\u00ED|Vazena pani)\s+(?!pane\b|pan\u00ED\b|pani\b|kolego\b|t\u00FDme\b|tyme\b|v\u0161em\b|vsem\b)([{UP}][{LOW}]{1,25}(?:\s+[{UP}][{LOW}]{1,25})?)'
+        },
+        [pscustomobject]@{
+            Name       = 'EmailSignaturePersonName'
+            Category   = 'PERSON'
+            Priority   = 59
+            GroupIndex = 1
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = Expand-CzClasses '(?:S pozdravem|S p\u0159\u00E1telsk\u00FDm pozdravem|S pratelskym pozdravem|D\u011Bkuji|Dekuji|D\u00EDky|Diky|Best regards|Kind regards|Regards|Sincerely|Cheers)[, ]*\r?\n\s*([{UP}][{LOW}]{1,25}(?:\s+[{UP}][{LOW}]{1,25}){1,2})'
+        },
+        [pscustomobject]@{
+            Name       = 'GUID'
+            Category   = 'GUID'
+            Priority   = 65
+            GroupIndex = 0
+            Options    = [System.Text.RegularExpressions.RegexOptions]::None
+            Pattern    = '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'
+        }
+    )
+
+    foreach ($r in $rules) {
+        Add-Member -InputObject $r -NotePropertyName Regex -NotePropertyValue ([regex]::new($r.Pattern, $r.Options, $timeout))
+    }
+    $script:DetectorRulesCache[$cacheKey] = $rules
+    return $rules
+}
+
+function Find-CustomTermCandidates {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Text,
+        [string[]]$Terms,
+        [int]$RegexTimeoutMs = 500
+    )
+
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    if ($null -eq $Terms -or $Terms.Count -eq 0) {
+        return ,$candidates
+    }
+
+    $timeout = [timespan]::FromMilliseconds($RegexTimeoutMs)
+    foreach ($rawTerm in $Terms) {
+        if ([string]::IsNullOrWhiteSpace($rawTerm)) { continue }
+        $term = $rawTerm.Trim()
+        if ($term.Length -lt 2) { continue }
+
+        $escaped = [regex]::Escape($term)
+        $pattern = if ($term -match '^[\p{L}\p{N}_]' -and $term -match '[\p{L}\p{N}_]$') {
+            "(?<![\p{L}\p{N}_])$escaped(?![\p{L}\p{N}_])"
+        }
+        else {
+            $escaped
+        }
+        $rx = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $timeout)
+        try {
+            # @() vynuti vyhodnoceni vsech shod uvnitr try (MatchCollection je lenive vyhodnocovana)
+            $found = @($rx.Matches($Text))
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            continue
+        }
+
+        foreach ($m in $found) {
+            $candidates.Add([pscustomobject]@{
+                Start    = $m.Index
+                Length   = $m.Length
+                Value    = $m.Value
+                Category = 'CUSTOM'
+                Priority = 25
+                Source   = 'CustomTerm'
+            })
+        }
+    }
+
+    return $candidates.ToArray()
+}
+
+function Test-LuhnChecksum {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Digits)
+    $sum = 0
+    $alt = $false
+    for ($i = $Digits.Length - 1; $i -ge 0; $i--) {
+        $d = [int][char]$Digits[$i] - 48
+        if ($alt) {
+            $d *= 2
+            if ($d -gt 9) { $d -= 9 }
+        }
+        $sum += $d
+        $alt = -not $alt
+    }
+    return ($sum % 10 -eq 0)
+}
+
+function Test-CzechBirthNumberPlain {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Digits)
+    $month = [int]$Digits.Substring(2, 2)
+    $day = [int]$Digits.Substring(4, 2)
+    $monthOk = ($month -ge 1 -and $month -le 12) -or ($month -ge 21 -and $month -le 32) -or ($month -ge 51 -and $month -le 62) -or ($month -ge 71 -and $month -le 82)
+    if (-not $monthOk -or $day -lt 1 -or $day -gt 31) { return $false }
+    $n = [int64]$Digits
+    if ($n % 11 -eq 0) { return $true }
+    # Zvlastni pripad: prvnich 9 cislic dava zbytek 10 a posledni cislice je 0
+    return (([int64]$Digits.Substring(0, 9)) % 11 -eq 10 -and $Digits[9] -eq '0')
+}
+
+function Test-CandidatePostFilter {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RuleName,
+        [Parameter(Mandatory)]
+        [string]$Value
+    )
+
+    switch ($RuleName) {
+        'WindowsDomainUser' {
+            # Nepovazovat relativni cesty k souborum (napr. src\SecMask.psm1) za DOMENA\uzivatel
+            if ($Value -match '\.(?:ps1|psm1|psd1|txt|log|json|xml|yaml|yml|cs|py|js|ts|jsx|tsx|exe|dll|bat|cmd|md|csv|docx|xlsx|pdf|config|ini|sh|html|css)$') {
+                return $false
+            }
+        }
+        'CodeSecretAssignment' {
+            # Hodnoty jako "Bearer" u token_type nebo true/false nejsou tajemstvi
+            if ($Value -match '^(?:bearer|basic|true|false|null|none|nil|undefined|string|changeme|\*{3,})$') {
+                return $false
+            }
+        }
+        'EnvOrYamlSecretAssignment' {
+            if ($Value -match '^(?:true|false|null|none|nil|undefined|string|int|integer|bool|boolean|number|object|array|changeme|\*{3,})$') {
+                return $false
+            }
+        }
+        'ContextualHostLabel' {
+            if ($Value -match '^(?:localhost|unknown|none|null|true|false|default|local|loopback)$') {
+                return $false
+            }
+        }
+        'ContextualEmailHeaderOrLabel' {
+            if ($Value -match '^(?:System Administrator|Unknown User|Not Available)$') {
+                return $false
+            }
+        }
+        'IBAN' {
+            $digitCount = ([regex]::Matches($Value, '\d')).Count
+            if ($digitCount -lt 6) {
+                return $false
+            }
+        }
+        'ContextualPhone' {
+            # Datum nebo cas za slovem "tel" neni telefonni cislo
+            if ($Value -match '^\d{4}-\d{2}-\d{2}' -or $Value -match '^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}$') {
+                return $false
+            }
+        }
+        'PasswordInProse' {
+            # Bez prefixu/specialniho znaku by sel o beznou slovni hodnotu ("password: required"); ciste ciselne PINy ponechat
+            if (-not (Test-HasSecretCharacterDiversity -Value $Value) -and $Value -notmatch '^\d{4,}$') {
+                return $false
+            }
+        }
+        'NetUsePassword' {
+            if (-not (Test-HasSecretCharacterDiversity -Value $Value)) {
+                return $false
+            }
+        }
+        'CreditCardPlain' {
+            return ($Value -match '^(?:[2-6])' -and (Test-LuhnChecksum -Digits $Value))
+        }
+        'CzechBirthNumberPlain' {
+            return (Test-CzechBirthNumberPlain -Digits $Value)
+        }
+    }
+
+    return $true
+}
+
+function Find-DeterministicCandidates {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        [hashtable]$Config,
+        [string[]]$CustomTerms
+    )
+
+    $candidates = [System.Collections.Generic.List[object]]::new()
+
+    $combinedTerms = [System.Collections.Generic.List[string]]::new()
+    foreach ($t in @($Config.CustomSensitiveTerms)) { if (-not [string]::IsNullOrWhiteSpace($t)) { $combinedTerms.Add([string]$t) } }
+    foreach ($t in @($CustomTerms)) { if (-not [string]::IsNullOrWhiteSpace($t)) { $combinedTerms.Add([string]$t) } }
+
+    if ($combinedTerms.Count -gt 0) {
+        foreach ($ct in (Find-CustomTermCandidates -Text $Text -Terms @($combinedTerms) -RegexTimeoutMs ([int]$Config.RegexTimeoutMs))) {
+            $candidates.Add($ct)
+        }
+    }
+
+    $rules = Get-DetectorRules -Config $Config
+
+    foreach ($rule in $rules) {
+        try {
+            $found = @($rule.Regex.Matches($Text))
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            Write-Warning "Detector rule '$($rule.Name)' timed out after $($Config.RegexTimeoutMs) ms."
+            continue
+        }
+
+        foreach ($m in $found) {
+            if ($m.Groups.Count -le $rule.GroupIndex) { continue }
+            $grp = $m.Groups[$rule.GroupIndex]
+            if (-not $grp.Success -or $grp.Length -eq 0) { continue }
+
+            $cStart = $grp.Index
+            $cLength = $grp.Length
+            $cValue = $grp.Value
+
+            # V retezcich typu "$part.hack3r.cz" zachovat promennou "$part." a maskovat jen samotnou domenu
+            if ($rule.Name -eq 'DomainOrFqdn' -and $cStart -gt 0 -and $Text[$cStart - 1] -eq '$') {
+                $dotIdx = $cValue.IndexOf('.')
+                if ($dotIdx -gt 0) {
+                    $rest = $cValue.Substring($dotIdx + 1)
+                    if ($rest.Contains('.')) {
+                        $cStart += ($dotIdx + 1)
+                        $cLength = $rest.Length
+                        $cValue = $rest
+                    }
+                }
+            }
+
+            if (-not (Test-CandidatePostFilter -RuleName $rule.Name -Value $cValue)) {
+                continue
+            }
+
+            $candidates.Add([pscustomobject]@{
+                Start    = $cStart
+                Length   = $cLength
+                Value    = $cValue
+                Category = $rule.Category
+                Priority = $rule.Priority
+                Source   = "Rule:$($rule.Name)"
+            })
+        }
+    }
+
+    return $candidates.ToArray()
+}
+
+
+
+# Sdilene konstanty (drive duplikovane v Engine/OllamaClient)
+$script:MaskTokenPattern = '\[\[ANON:[A-Z0-9_]+:\d{3,}\]\]|\bANON_[A-Z0-9_]+_\d{3,}\b|\[\[REDACTED:[A-Z0-9_]+\]\]|\bREDACTED_[A-Z0-9_]+\b'
+$script:MaskTokenRegex = [regex]::new($script:MaskTokenPattern)
+$script:MaskTokenExactRegex = [regex]::new("^(?:$($script:MaskTokenPattern))$")
+$script:CaseInsensitiveCategories = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]@('HOST', 'DOMAIN', 'PATH', 'EMAIL', 'USER', 'IPV6', 'MAC', 'GUID', 'PERSON', 'ORG', 'PROJECT', 'CUSTOM', 'LOC'),
+    [System.StringComparer]::OrdinalIgnoreCase)
+$script:PreservedRegexCache = @{}
+$script:PropagatedRegexCache = @{}
+
+function Find-MaskTokenRanges {
+    # Rozsahy jiz existujicich tokenu v textu (serazene, neprekryvajici se) pro rychle overeni binarnim pulenim
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Text
+    )
+    $starts = [System.Collections.Generic.List[int]]::new()
+    $ends = [System.Collections.Generic.List[int]]::new()
+    foreach ($tm in $script:MaskTokenRegex.Matches($Text)) {
+        $starts.Add($tm.Index)
+        $ends.Add($tm.Index + $tm.Length)
+    }
+    return [pscustomobject]@{ Starts = $starts.ToArray(); Ends = $ends.ToArray() }
+}
+
+function Test-OverlapsTokenRange {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $Ranges,
+        [Parameter(Mandatory)]
+        [int]$Start,
+        [Parameter(Mandatory)]
+        [int]$End
+    )
+    $ends = $Ranges.Ends
+    $lo = 0
+    $hi = $ends.Length
+    # Nejmensi index, jehoz konec je za zacatkem kandidata
+    while ($lo -lt $hi) {
+        $mid = ($lo + $hi) -shr 1
+        if ($ends[$mid] -gt $Start) { $hi = $mid } else { $lo = $mid + 1 }
+    }
+    return ($lo -lt $ends.Length -and $Ranges.Starts[$lo] -lt $End)
+}
+
+function Test-IsPreservedValue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Value,
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    # Nikdy znovu neanonymizovat jiz existujici tokeny (vcetne CodeSafe REDACTED_)
+    if ($script:MaskTokenExactRegex.IsMatch($Value)) {
+        return $true
+    }
+
+    $timeoutMs = if ($Config.ContainsKey('RegexTimeoutMs')) { [int]$Config.RegexTimeoutMs } else { 500 }
+
+    foreach ($pattern in @($Config.PreservedPatterns)) {
+        if ([string]::IsNullOrWhiteSpace($pattern)) { continue }
+        $cacheKey = "$timeoutMs|$pattern"
+        if (-not $script:PreservedRegexCache.ContainsKey($cacheKey)) {
+            $script:PreservedRegexCache[$cacheKey] = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, [timespan]::FromMilliseconds($timeoutMs))
+        }
+        try {
+            if ($script:PreservedRegexCache[$cacheKey].IsMatch($Value)) {
+                return $true
+            }
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            continue
+        }
+    }
+
+    return $false
+}
+
+function Get-CanonicalLookupKey {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Category,
+        [Parameter(Mandatory)]
+        [string]$Value
+    )
+    # Pro korelaci SIEM logu sjednocujeme velikost pismen u sitovych a identitnich entit;
+    # pro hesla, klice a tokeny zachovavame striktni case-sensitivity.
+    $cat = $Category.ToUpperInvariant()
+    if ($script:CaseInsensitiveCategories.Contains($cat)) {
+        return "$cat|$($Value.ToLowerInvariant())"
+    }
+    return "$cat|$Value"
+}
+
+function Format-MaskToken {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Category,
+        [Parameter(Mandatory)]
+        [int]$Index,
+        [Parameter(Mandatory)]
+        [ValidateSet('Bracket', 'CodeSafe')]
+        [string]$TokenFormat
+    )
+    $cat = $Category.ToUpperInvariant() -replace '[^A-Z0-9_]', '_'
+    $num = $Index.ToString('D3')
+    if ($TokenFormat -eq 'CodeSafe') {
+        return "ANON_${cat}_${num}"
+    }
+    return "[[ANON:${cat}:${num}]]"
+}
+
+function Resolve-NonOverlappingSpans {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Candidates,
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    $filtered = [System.Collections.Generic.List[object]]::new()
+    # Rozhodnuti o ponechani hodnoty se pocita jednou pro kazdou unikatni hodnotu
+    $preservedCache = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+    foreach ($c in $Candidates) {
+        if ([string]::IsNullOrEmpty($c.Value)) { continue }
+        $isPreserved = $false
+        if (-not $preservedCache.TryGetValue($c.Value, [ref]$isPreserved)) {
+            $isPreserved = Test-IsPreservedValue -Value $c.Value -Config $Config
+            $preservedCache[$c.Value] = $isPreserved
+        }
+        if ($isPreserved) { continue }
+        $filtered.Add($c)
+    }
+
+    if ($filtered.Count -eq 0) {
+        return ,@()
+    }
+
+    # Trideni: nejvyssi priorita (nejnizsi cislo), pak nejdelsi shoda, pak pozice.
+    # Slozeny 63bitovy klic (7b priorita | 24b inverzni delka | 32b zacatek) umozni nativni razeni bez script blocku.
+    # Pozor: [Array]::Sort(klice, objekty) v PowerShellu objekty neprerazuje, proto se raji radi pole indexu (int[]).
+    $items = $filtered.ToArray()
+    $keys = [long[]]::new($items.Length)
+    $order = [int[]]::new($items.Length)
+    $maxEnd = 0
+    for ($i = 0; $i -lt $items.Length; $i++) {
+        $c = $items[$i]
+        $prio = [Math]::Max(0, [Math]::Min([int]$c.Priority, 127))
+        $len = [Math]::Min([int]$c.Length, 16777215)
+        $keys[$i] = ([long]$prio -shl 56) -bor ([long](16777215 - $len) -shl 32) -bor [long]$c.Start
+        $order[$i] = $i
+        $end = [int]$c.Start + [int]$c.Length
+        if ($end -gt $maxEnd) { $maxEnd = $end }
+    }
+    [Array]::Sort($keys, $order)
+
+    # Obsazenostni pole: kontrola prekryvu je nativni IndexOf, ne porovnani se vsemi prijatymi spany
+    $occupied = [bool[]]::new($maxEnd)
+    $accepted = [System.Collections.Generic.List[object]]::new()
+    foreach ($idx in $order) {
+        $cand = $items[$idx]
+        $s = [int]$cand.Start
+        $len = [int]$cand.Length
+        if ([Array]::IndexOf($occupied, $true, $s, $len) -ge 0) { continue }
+        for ($p = $s; $p -lt ($s + $len); $p++) { $occupied[$p] = $true }
+        $accepted.Add($cand)
+    }
+
+    if ($accepted.Count -eq 0) {
+        return ,@()
+    }
+    $accItems = $accepted.ToArray()
+    $startKeys = [int[]]::new($accItems.Length)
+    $accOrder = [int[]]::new($accItems.Length)
+    for ($i = 0; $i -lt $accItems.Length; $i++) {
+        $startKeys[$i] = [int]$accItems[$i].Start
+        $accOrder[$i] = $i
+    }
+    [Array]::Sort($startKeys, $accOrder)
+    $sortedOut = [object[]]::new($accItems.Length)
+    for ($i = 0; $i -lt $accOrder.Length; $i++) { $sortedOut[$i] = $accItems[$accOrder[$i]] }
+    return ,$sortedOut
+}
+
+function Get-OrCreateTokenForValue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $SessionState,
+        [Parameter(Mandatory)]
+        [string]$Category,
+        [Parameter(Mandatory)]
+        [string]$OriginalValue,
+        [Parameter(Mandatory)]
+        [string]$Source,
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    $cat = $Category.ToUpperInvariant() -replace '[^A-Z0-9_]', '_'
+    if (@($Config.IrreversibleCategories) -contains $cat) {
+        $SessionState.RedactedCount++
+        if ($SessionState.TokenFormat -eq 'CodeSafe') {
+            return "REDACTED_$cat"
+        }
+        return "[[REDACTED:$cat]]"
+    }
+
+    $canonicalKey = Get-CanonicalLookupKey -Category $cat -Value $OriginalValue
+    if ($SessionState.LookupKeyToToken.ContainsKey($canonicalKey)) {
+        return $SessionState.LookupKeyToToken[$canonicalKey]
+    }
+
+    $nextIndex = 1
+    if ($SessionState.Counters.ContainsKey($cat)) {
+        $nextIndex = $SessionState.Counters[$cat] + 1
+    }
+    $SessionState.Counters[$cat] = $nextIndex
+
+    $token = Format-MaskToken -Category $cat -Index $nextIndex -TokenFormat $SessionState.TokenFormat
+    $entry = [pscustomobject]@{
+        Token        = $token
+        Category     = $cat
+        Original     = $OriginalValue
+        CanonicalKey = $canonicalKey
+        Source       = $Source
+    }
+    $SessionState.TokenToEntry[$token] = $entry
+    $SessionState.LookupKeyToToken[$canonicalKey] = $token
+    return $token
+}
+
+function Find-PropagatedEntityCandidates {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        $SessionState,
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrEmpty($Text) -or $SessionState.TokenToEntry.Count -eq 0) {
+        return ,@()
+    }
+
+    $propagableCategories = @('PERSON', 'ORG', 'PROJECT', 'SECRET', 'CREDENTIAL', 'API_KEY', 'TOKEN', 'JWT', 'CUSTOM', 'EMAIL', 'IBAN', 'CARD', 'PERSONAL_ID', 'HOST', 'DOMAIN', 'USER', 'HIGH_ENTROPY', 'PATH', 'CHAT_ID')
+    $shortOkCategories = @('CUSTOM', 'SECRET', 'API_KEY', 'CREDENTIAL', 'ORG')
+    $genericStopWords = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($sw in @('admin', 'root', 'user', 'test', 'system', 'public', 'default', 'localhost', 'none', 'null', 'true', 'false')) {
+        $null = $genericStopWords.Add($sw)
+    }
+
+    $timeoutMs = if ($Config.ContainsKey('RegexTimeoutMs')) { [int]$Config.RegexTimeoutMs } else { 500 }
+    $timeout = [timespan]::FromMilliseconds($timeoutMs)
+
+    # Rozsahy jiz existujicich tokenu nesmi byt prepsany
+    $tokenRanges = Find-MaskTokenRanges -Text $Text
+
+    foreach ($entry in $SessionState.TokenToEntry.Values) {
+        $cat = [string]$entry.Category
+        $orig = [string]$entry.Original
+        if ($propagableCategories -notcontains $cat) { continue }
+        if ([string]::IsNullOrWhiteSpace($orig)) { continue }
+
+        $minLen = if ($shortOkCategories -contains $cat) { 3 } else { 4 }
+        if ($orig.Length -lt $minLen) { continue }
+        if ($genericStopWords.Contains($orig)) { continue }
+        if (Test-IsPreservedValue -Value $orig -Config $Config) { continue }
+
+        $escaped = [regex]::Escape($orig)
+        $prefix = if ($orig -match '^[\p{L}\p{N}_]') { '(?<![\p{L}\p{N}_])' } else { '' }
+        $suffix = if ($orig -match '[\p{L}\p{N}_]$') { '(?![\p{L}\p{N}_])' } else { '' }
+        $pattern = "$prefix$escaped$suffix"
+
+        $isCi = $script:CaseInsensitiveCategories.Contains($cat)
+        $rxCacheKey = "$timeoutMs|$isCi|$pattern"
+        if (-not $script:PropagatedRegexCache.ContainsKey($rxCacheKey)) {
+            $rxOpts = if ($isCi) {
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            }
+            else {
+                [System.Text.RegularExpressions.RegexOptions]::None
+            }
+            $script:PropagatedRegexCache[$rxCacheKey] = [regex]::new($pattern, $rxOpts, $timeout)
+        }
+        $rx = $script:PropagatedRegexCache[$rxCacheKey]
+        try {
+            $found = @($rx.Matches($Text))
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            continue
+        }
+
+        foreach ($m in $found) {
+            if (-not (Test-OverlapsTokenRange -Ranges $tokenRanges -Start $m.Index -End ($m.Index + $m.Length))) {
+                $candidates.Add([pscustomobject]@{
+                    Start    = $m.Index
+                    Length   = $m.Length
+                    Value    = $m.Value
+                    Category = $cat
+                    Priority = 88
+                    Source   = "Propagated:$($entry.Source)"
+                })
+            }
+        }
+    }
+
+    return ,$candidates.ToArray()
+}
+
+function Invoke-SpanReplacement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]]$Spans,
+        [Parameter(Mandatory)]
+        $SessionState,
+        [Parameter(Mandatory)]
+        [hashtable]$Config
+    )
+
+    $validSpans = @($Spans | Where-Object { $null -ne $_ })
+    if ([string]::IsNullOrEmpty($Text) -or $validSpans.Count -eq 0) {
+        return [pscustomobject]@{
+            MaskedText   = $Text
+            AppliedCount = 0
+            Events       = @()
+        }
+    }
+
+    $sb = [System.Text.StringBuilder]::new($Text.Length + 64)
+    $cursor = 0
+    $events = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($span in $validSpans) {
+        if ($span.Start -gt $cursor) {
+            $null = $sb.Append($Text, $cursor, $span.Start - $cursor)
+        }
+        $token = Get-OrCreateTokenForValue `
+            -SessionState $SessionState `
+            -Category $span.Category `
+            -OriginalValue $span.Value `
+            -Source $span.Source `
+            -Config $Config
+
+        $null = $sb.Append($token)
+        $cursor = $span.Start + $span.Length
+
+        $events.Add([pscustomobject]@{
+            Token    = $token
+            Category = $span.Category
+            Source   = $span.Source
+            Length   = $span.Length
+        })
+    }
+
+    if ($cursor -lt $Text.Length) {
+        $null = $sb.Append($Text, $cursor, $Text.Length - $cursor)
+    }
+
+    return [pscustomobject]@{
+        MaskedText   = $sb.ToString()
+        AppliedCount = $events.Count
+        Events       = @($events)
+    }
+}
+
+function Invoke-TextUnmask {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        $SessionState,
+        [int]$RegexTimeoutMs = 500
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return [pscustomobject]@{
+            RestoredText     = $Text
+            ReplacedCount    = 0
+            UnresolvedTokens = @()
+            CaseMismatches   = @()
+        }
+    }
+
+    # Podporuje oba formaty tokenu (vcetne fallbacku pokud AI zredukuje [[...]] na [...])
+    $tokenPattern = '\[{1,2}ANON:[A-Z0-9_]+:\d{3,}\]{1,2}|\bANON_[A-Z0-9_]+_\d{3,}\b'
+    $rx = [regex]::new($tokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, [timespan]::FromMilliseconds($RegexTimeoutMs))
+    $found = @($rx.Matches($Text))
+
+    if ($found.Count -eq 0) {
+        return [pscustomobject]@{
+            RestoredText     = $Text
+            ReplacedCount    = 0
+            UnresolvedTokens = @()
+            CaseMismatches   = @()
+        }
+    }
+
+    # Case-insensitive index pouze jako zaloha, kdyz externi AI zmeni velikost pismen v tokenu
+    $ciLookup = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($kv in $SessionState.TokenToEntry.GetEnumerator()) {
+        $ciLookup[$kv.Key] = $kv.Value
+    }
+
+    $sb = [System.Text.StringBuilder]::new($Text.Length + 64)
+    $cursor = 0
+    $replaced = 0
+    $unresolved = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $caseMismatches = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+    foreach ($m in $found) {
+        if ($m.Index -gt $cursor) {
+            $null = $sb.Append($Text, $cursor, $m.Index - $cursor)
+        }
+
+        $tok = $m.Value
+        $lookupTok = $tok
+        if ($tok -match '^\[ANON:[A-Z0-9_]+:\d{3,}\]$') {
+            $lookupTok = "[$tok]"
+        }
+
+        if ($SessionState.TokenToEntry.ContainsKey($tok)) {
+            $null = $sb.Append($SessionState.TokenToEntry[$tok].Original)
+            $replaced++
+        }
+        elseif ($ciLookup.ContainsKey($lookupTok)) {
+            $null = $sb.Append($ciLookup[$lookupTok].Original)
+            $replaced++
+            $null = $caseMismatches.Add($tok)
+        }
+        else {
+            $null = $sb.Append($tok)
+            $null = $unresolved.Add($tok)
+        }
+
+        $cursor = $m.Index + $m.Length
+    }
+
+    if ($cursor -lt $Text.Length) {
+        $null = $sb.Append($Text, $cursor, $Text.Length - $cursor)
+    }
+
+    return [pscustomobject]@{
+        RestoredText     = $sb.ToString()
+        ReplacedCount    = $replaced
+        UnresolvedTokens = @($unresolved)
+        CaseMismatches   = @($caseMismatches)
+    }
+}
+
+
+
+function Assert-SafeOllamaEndpoint {
+    # Do Ollamy odchazi text s dosud nezamaskovanymi jmeny/firmami, proto jen https nebo loopback (pokud neni vyslovne povoleno jinak)
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+        [switch]$AllowInsecure
+    )
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($Endpoint, [System.UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http', 'https')) {
+        throw [System.ArgumentException]::new("Invalid Ollama endpoint '$Endpoint' (expected http(s)://host:port).")
+    }
+    if ($uri.Scheme -eq 'https') { return }
+    $isLoopback = $uri.IsLoopback -or $uri.Host -eq 'localhost'
+    if (-not $isLoopback -and -not $AllowInsecure) {
+        throw [System.InvalidOperationException]::new(
+            "Refusing to send text to non-loopback Ollama endpoint '$Endpoint' over unencrypted HTTP. " +
+            "Use https:// (TLS reverse proxy), a loopback address, or set AllowInsecureOllama = `$true in Config\local.config.psd1 / pass -AllowInsecureOllama.")
+    }
+}
+function Test-OllamaTcpReachable {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Uri,
+        [int]$ConnectTimeoutMs = 1500
+    )
+    $parsed = [System.Uri]$Uri
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $tcp.BeginConnect($parsed.Host, $parsed.Port, $null, $null)
+        $connected = $iar.AsyncWaitHandle.WaitOne($ConnectTimeoutMs, $false)
+        if (-not $connected) {
+            return $false
+        }
+        $tcp.EndConnect($iar)
+        return $true
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $tcp.Close()
+    }
+}
+
+function Invoke-OllamaHttpRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('GET', 'POST')]
+        [string]$Method,
+        [Parameter(Mandatory)]
+        [string]$Uri,
+        [string]$JsonBody,
+        [int]$TimeoutSeconds = 45,
+        [int]$ConnectTimeoutMs = 1500
+    )
+
+    if (-not (Test-OllamaTcpReachable -Uri $Uri -ConnectTimeoutMs $ConnectTimeoutMs)) {
+        throw [System.Net.WebException]::new("Ollama server '$Uri' is unreachable within ${ConnectTimeoutMs} ms (offline or blocked).")
+    }
+
+    $params = @{
+        Method      = $Method
+        Uri         = $Uri
+        TimeoutSec  = $TimeoutSeconds
+        ErrorAction = 'Stop'
+    }
+    if ($Method -eq 'POST') {
+        $params['ContentType'] = 'application/json; charset=utf-8'
+        $params['Body'] = [System.Text.Encoding]::UTF8.GetBytes($JsonBody)
+    }
+
+    return Invoke-RestMethod @params
+}
+
+function ConvertFrom-OllamaJsonResponse {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RawResponse
+    )
+
+    $cleaned = $RawResponse.Trim()
+    # Odstranit pripadne markdown code fence (```json ... ```)
+    if ($cleaned -match '^```(?:json)?\s*([\s\S]*?)\s*```$') {
+        $cleaned = $Matches[1].Trim()
+    }
+
+    try {
+        $obj = $cleaned | ConvertFrom-Json
+        if ($obj -is [System.Array]) {
+            return [pscustomobject]@{ entities = $obj }
+        }
+        return $obj
+    }
+    catch {
+        # Fallback: najit prvni JSON objekt nebo pole v odpovedi
+        $objStart = $cleaned.IndexOf('{')
+        $objEnd = $cleaned.LastIndexOf('}')
+        if ($objStart -ge 0 -and $objEnd -gt $objStart) {
+            $slice = $cleaned.Substring($objStart, $objEnd - $objStart + 1)
+            return ($slice | ConvertFrom-Json)
+        }
+        $arrStart = $cleaned.IndexOf('[')
+        $arrEnd = $cleaned.LastIndexOf(']')
+        if ($arrStart -ge 0 -and $arrEnd -gt $arrStart) {
+            $slice = $cleaned.Substring($arrStart, $arrEnd - $arrStart + 1)
+            $arr = $slice | ConvertFrom-Json
+            return [pscustomobject]@{ entities = @($arr) }
+        }
+        throw
+    }
+}
+
+function Split-TextIntoLineChunks {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Text,
+        [int]$MaxChars = 12000
+    )
+    if ($Text.Length -le $MaxChars) {
+        return @($Text)
+    }
+
+    $chunks = [System.Collections.Generic.List[string]]::new()
+    $lines = $Text -split "(?<=\r?\n)"
+    $sb = [System.Text.StringBuilder]::new()
+
+    foreach ($line in $lines) {
+        if ($sb.Length -gt 0 -and ($sb.Length + $line.Length) -gt $MaxChars) {
+            $chunks.Add($sb.ToString())
+            $null = $sb.Clear()
+        }
+        if ($line.Length -gt $MaxChars) {
+            if ($sb.Length -gt 0) {
+                $chunks.Add($sb.ToString())
+                $null = $sb.Clear()
+            }
+            $step = [Math]::Max(1, $MaxChars - 200)
+            for ($i = 0; $i -lt $line.Length; $i += $step) {
+                $take = [Math]::Min($MaxChars, $line.Length - $i)
+                $chunks.Add($line.Substring($i, $take))
+                if (($i + $take) -ge $line.Length) { break }
+            }
+        }
+        else {
+            $null = $sb.Append($line)
+        }
+    }
+    if ($sb.Length -gt 0) {
+        $chunks.Add($sb.ToString())
+    }
+    return ,$chunks
+}
+
+function Get-OllamaNerCandidates {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        [hashtable]$Config,
+        [string]$ModelOverride,
+        [string]$EndpointOverride
+    )
+
+    $endpoint = if ($EndpointOverride) { $EndpointOverride.TrimEnd('/') } else { $Config.OllamaEndpoint.TrimEnd('/') }
+    Assert-SafeOllamaEndpoint -Endpoint $endpoint -AllowInsecure:([bool]($Config.ContainsKey('AllowInsecureOllama') -and $Config.AllowInsecureOllama))
+    $model = if ($ModelOverride) { $ModelOverride } else { $Config.OllamaModel }
+    $timeout = [int]$Config.OllamaTimeoutSeconds
+    $connectMs = if ($Config.ContainsKey('OllamaConnectTimeoutMs')) { [int]$Config.OllamaConnectTimeoutMs } else { 1500 }
+    $numCtx = if ($Config.ContainsKey('OllamaNumCtx')) { [int]$Config.OllamaNumCtx } else { 8192 }
+    $maxChars = [int]$Config.MaxInputCharsForAI
+    $regexTimeoutMs = if ($Config.ContainsKey('RegexTimeoutMs')) { [int]$Config.RegexTimeoutMs } else { 500 }
+    $regexTimeout = [timespan]::FromMilliseconds($regexTimeoutMs)
+
+    $allowedCategories = @('PERSON', 'ORG', 'PROJECT', 'HOST', 'SECRET', 'LOC')
+    $stopWords = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($w in @(
+        'SIEM', 'Windows', 'Linux', 'PowerShell', 'Python', 'JSON', 'XML', 'YAML', 'CSV', 'HTTP', 'HTTPS',
+        'TCP', 'UDP', 'DNS', 'LDAP', 'SMB', 'RDP', 'SSH', 'TLS', 'SSL', 'Error', 'Warning', 'Info', 'Alert',
+        'Incident', 'Critical', 'High', 'Medium', 'Low', 'Server', 'Client', 'Admin', 'Root', 'User',
+        'Password', 'Token', 'localhost', 'System', 'Process', 'Service', 'Network', 'Firewall', 'Endpoint',
+        'True', 'False', 'Null', 'None', 'String', 'Object', 'Array', 'Malware', 'Phishing', 'Ransomware',
+        'Czech', 'English', 'Analytik', 'Klient', 'Projekt', 'Firma', 'Spolecnost'
+    )) {
+        $null = $stopWords.Add($w)
+    }
+
+    $systemPrompt = @"
+You are a strict cybersecurity PII and secret extractor.
+Analyze the provided text and extract ONLY remaining sensitive entities that are NOT already masked as [[ANON:...]], ANON_*, [[REDACTED:...]], or REDACTED_*.
+Target categories:
+- PERSON: real human full names or usernames in prose
+- ORG: company, client, vendor, or organization names
+- PROJECT: internal project or operation codenames
+- HOST: internal server/workstation hostnames without public domain
+- SECRET: unstructured passwords, passphrases, or PINs mentioned in prose
+- LOC: specific street addresses or office locations
+
+Rules:
+1. Return ONLY valid JSON in the exact format: {"entities":[{"value":"exact_substring","category":"CATEGORY"}]}
+2. "value" MUST be an exact verbatim substring from the input text.
+3. Do NOT include already masked placeholders ([[ANON:...]], ANON_*, [[REDACTED:...]], REDACTED_*).
+4. Do NOT include generic technical terms, protocol names, CVE IDs, MITRE IDs, or log severity words.
+5. If nothing sensitive remains, return {"entities":[]}.
+"@
+
+    $chunks = Split-TextIntoLineChunks -Text $Text -MaxChars $maxChars
+    $extractedMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+
+    foreach ($chunk in $chunks) {
+        if ([string]::IsNullOrWhiteSpace($chunk)) { continue }
+
+        $requestObj = @{
+            model   = $model
+            system  = $systemPrompt
+            prompt  = "Extract sensitive entities from this text:`n`n$chunk"
+            stream  = $false
+            format  = 'json'
+            options = @{
+                temperature = 0.0
+                num_ctx     = $numCtx
+            }
+        }
+        $bodyJson = $requestObj | ConvertTo-Json -Depth 6 -Compress
+
+        $resp = Invoke-OllamaHttpRequest -Method POST -Uri "$endpoint/api/generate" -JsonBody $bodyJson -TimeoutSeconds $timeout -ConnectTimeoutMs $connectMs
+        if ($null -eq $resp -or [string]::IsNullOrWhiteSpace($resp.response)) {
+            continue
+        }
+
+        $parsed = $null
+        try {
+            $parsed = ConvertFrom-OllamaJsonResponse -RawResponse ([string]$resp.response)
+        }
+        catch {
+            Write-Warning "Ollama returned non-JSON response; skipping AI extraction for chunk."
+            continue
+        }
+
+        if ($null -eq $parsed -or $null -eq $parsed.entities) {
+            Write-Warning 'Ollama returned JSON without an "entities" array; skipping AI extraction for chunk.'
+            continue
+        }
+
+        foreach ($ent in @($parsed.entities)) {
+            $val = [string]$ent.value
+            $cat = ([string]$ent.category).ToUpperInvariant()
+
+            if ([string]::IsNullOrWhiteSpace($val)) { continue }
+            $val = $val.Trim()
+            if ($val.Length -lt 3 -or $val.Length -gt 200) { continue }
+            if ($val -match '^(?:\d{1,5}|[^\p{L}\p{N}]+)$') { continue }
+            if ($val -match '\[\[ANON:|ANON_|REDACTED') { continue }
+            if ($stopWords.Contains($val)) { continue }
+            if ($allowedCategories -notcontains $cat) { $cat = 'AI_ENTITY' }
+
+            # Overeni proti halucinaci: hodnota musi skutecne existovat v textu
+            if ($chunk.IndexOf($val, [System.StringComparison]::Ordinal) -lt 0) { continue }
+
+            if (-not $extractedMap.ContainsKey($val)) {
+                $extractedMap[$val] = $cat
+            }
+        }
+    }
+
+    # Prevod nalezenych entit na presne pozicni spany v celem textu (nezasahujici do existujicich tokenu)
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $tokenRanges = Find-MaskTokenRanges -Text $Text
+
+    foreach ($kv in $extractedMap.GetEnumerator()) {
+        $val = $kv.Key
+        $cat = $kv.Value
+        $escaped = [regex]::Escape($val)
+        $pattern = if ($val -match '^[\p{L}\p{N}_]' -and $val -match '[\p{L}\p{N}_]$') {
+            "(?<![\p{L}\p{N}_])$escaped(?![\p{L}\p{N}_])"
+        }
+        else {
+            $escaped
+        }
+
+        $rx = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::None, $regexTimeout)
+        try {
+            $found = @($rx.Matches($Text))
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            continue
+        }
+
+        foreach ($m in $found) {
+            if (-not (Test-OverlapsTokenRange -Ranges $tokenRanges -Start $m.Index -End ($m.Index + $m.Length))) {
+                $candidates.Add([pscustomobject]@{
+                    Start    = $m.Index
+                    Length   = $m.Length
+                    Value    = $m.Value
+                    Category = $cat
+                    Priority = 90
+                    Source   = "Ollama:$model"
+                })
+            }
+        }
+    }
+
+    return ,$candidates
+}
+
+
+
+# Ctecky dokumentu pro Read-MaskInputFile. Vsechny jen cti vstupni soubor a vraci cisty text (nic nemeni ani nespousti).
+# Soubor je zamerne cisty ASCII (viz test "Source hygiene").
+
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { Write-Verbose 'CodePagesEncodingProvider not available (Windows PowerShell 5.1 has the code pages built in).' }
+
+$script:Latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$script:MaxInputBytes = 200MB
+$script:MaxExpandedBytes = 200MB
+$script:ZipTotalExpandedBytes = 0L
+$script:LastInputNote = $null
+
+function Get-MaskInputNote {
+    <#
+    .SYNOPSIS
+    Vrati poznamku k poslednimu nacteni souboru (napr. jaka ctecka byla pouzita nebo ze dokument vyzaduje kontrolu), jinak $null.
+    #>
+    [CmdletBinding()]
+    param()
+    return $script:LastInputNote
+}
+
+function Add-InputNote {
+    param([string]$Note)
+    if ([string]::IsNullOrEmpty($script:LastInputNote)) { $script:LastInputNote = $Note } else { $script:LastInputNote = "$($script:LastInputNote) $Note" }
+}
+
+function Get-EncodingOrDefault {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return [System.Text.Encoding]::UTF8 }
+    $n = ($Name -replace '\*.*$', '').Trim('"', ' ', "'")
+    try { return [System.Text.Encoding]::GetEncoding($n) } catch { return [System.Text.Encoding]::UTF8 }
+}
+
+function ConvertFrom-TextBytes {
+    # Textovy soubor: BOM, UTF-8 (striktne), jinak Windows-1250; binarni data (NUL) se odmitnou misto nesmyslneho vystupu
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    $len = $Bytes.Length
+    if ($len -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($Bytes, 3, $len - 3) }
+    if ($len -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($Bytes, 2, $len - 2) }
+    if ($len -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($Bytes, 2, $len - 2) }
+    $probe = [Math]::Min($len, 8192)
+    for ($i = 0; $i -lt $probe; $i++) {
+        if ($Bytes[$i] -eq 0) { throw 'File looks like a binary format that SecMask cannot read as text (contains NUL bytes). Supported documents: .docx .xlsx .pptx .pdf .eml .msg .html .rtf and plain text.' }
+    }
+    try {
+        return ([System.Text.UTF8Encoding]::new($false, $true)).GetString($Bytes)
+    }
+    catch {
+        Add-InputNote 'The file is not valid UTF-8; it was decoded as Windows-1250.'
+        return (Get-EncodingOrDefault 'windows-1250').GetString($Bytes)
+    }
+}
+
+# --- ZIP / OOXML ------------------------------------------------------------------------------------------------------
+
+function Get-ZipEntryBytes {
+    param($Entry)
+    $in = $Entry.Open()
+    $ms = [System.IO.MemoryStream]::new()
+    try {
+        $buf = New-Object byte[] 81920
+        $total = 0L
+        while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+            $total += $n
+            $script:ZipTotalExpandedBytes += $n
+            if ($total -gt $script:MaxExpandedBytes -or $script:ZipTotalExpandedBytes -gt $script:MaxExpandedBytes) {
+                throw "Archive entry '$($Entry.FullName)' exceeds the archive safety limit ($([int]($script:MaxExpandedBytes / 1MB)) MB)."
+            }
+            $ms.Write($buf, 0, $n)
+        }
+        return , $ms.ToArray()
+    }
+    finally { $in.Dispose(); $ms.Dispose() }
+}
+
+function Read-ZipEntryXml {
+    # DTD je zakazano (ochrana proti XXE a "billion laughs"), externi zdroje se nenacitaji
+    param($Entry)
+    $bytes = Get-ZipEntryBytes -Entry $Entry
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $ms = [System.IO.MemoryStream]::new($bytes)
+    $reader = [System.Xml.XmlReader]::Create($ms, $settings)
+    $doc = [System.Xml.XmlDocument]::new()
+    $doc.XmlResolver = $null
+    try { $doc.Load($reader) } finally { $reader.Dispose(); $ms.Dispose() }
+    return $doc
+}
+
+function Get-OoxmlParagraphLine {
+    # Text odstavcu (a:p / w:p): t = text, br = novy radek, tab = tabulator
+    param($Paragraph)
+    $sb = [System.Text.StringBuilder]::new()
+    foreach ($n in $Paragraph.SelectNodes(".//*[local-name()='t' or local-name()='br' or local-name()='tab']")) {
+        switch ($n.LocalName) {
+            't' { $null = $sb.Append($n.InnerText) }
+            'br' { $null = $sb.Append("`n") }
+            'tab' { $null = $sb.Append("`t") }
+        }
+    }
+    return $sb.ToString()
+}
+
+function ConvertFrom-ExcelColumnName {
+    param([string]$CellRef)
+    $letters = [regex]::Match($CellRef, '^[A-Za-z]+').Value.ToUpperInvariant()
+    $idx = 0
+    foreach ($ch in $letters.ToCharArray()) { $idx = $idx * 26 + ([int]$ch - 64) }
+    return ($idx - 1)
+}
+
+function Read-XlsxText {
+    param($Zip)
+    $shared = [System.Collections.Generic.List[string]]::new()
+    $ssEntry = $Zip.GetEntry('xl/sharedStrings.xml')
+    if ($ssEntry) {
+        $ss = Read-ZipEntryXml -Entry $ssEntry
+        foreach ($si in $ss.SelectNodes("//*[local-name()='si']")) {
+            $shared.Add((($si.SelectNodes(".//*[local-name()='t'][not(ancestor::*[local-name()='rPh'])]") | ForEach-Object { $_.InnerText }) -join ''))
+        }
+    }
+
+    # Poradi a nazvy listu z workbook.xml (vcetne skrytych listu - mohou obsahovat citliva data)
+    $sheets = [System.Collections.Generic.List[object]]::new()
+    $wbEntry = $Zip.GetEntry('xl/workbook.xml')
+    $relEntry = $Zip.GetEntry('xl/_rels/workbook.xml.rels')
+    if ($wbEntry -and $relEntry) {
+        $relMap = @{}
+        foreach ($r in (Read-ZipEntryXml -Entry $relEntry).SelectNodes("//*[local-name()='Relationship']")) { $relMap[$r.GetAttribute('Id')] = $r.GetAttribute('Target') }
+        foreach ($sh in (Read-ZipEntryXml -Entry $wbEntry).SelectNodes("//*[local-name()='sheet']")) {
+            $rid = $sh.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+            $target = [string]$relMap[$rid]
+            if ($target) {
+                $path = if ($target.StartsWith('/')) { $target.TrimStart('/') } else { "xl/$target" }
+                $sheets.Add([pscustomobject]@{ Name = $sh.GetAttribute('name'); Path = $path })
+            }
+        }
+    }
+    if ($sheets.Count -eq 0) {
+        foreach ($e in @($Zip.Entries | Where-Object { $_.FullName -match '^xl/worksheets/sheet\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '\d+').Value) })) {
+            $sheets.Add([pscustomobject]@{ Name = $e.FullName; Path = $e.FullName })
+        }
+    }
+
+    $out = [System.Text.StringBuilder]::new()
+    foreach ($sheet in $sheets) {
+        $entry = $Zip.GetEntry($sheet.Path)
+        if (-not $entry) { continue }
+        $null = $out.AppendLine("=== Sheet: $($sheet.Name) ===")
+        $doc = Read-ZipEntryXml -Entry $entry
+        foreach ($row in $doc.SelectNodes("//*[local-name()='row']")) {
+            $cells = [System.Collections.Generic.List[string]]::new()
+            foreach ($c in $row.ChildNodes) {
+                if ($c.LocalName -ne 'c') { continue }
+                $col = ConvertFrom-ExcelColumnName -CellRef $c.GetAttribute('r')
+                while ($col -ge 0 -and $cells.Count -lt $col) { $cells.Add('') }
+                $t = $c.GetAttribute('t')
+                $v = $null
+                foreach ($child in $c.ChildNodes) { if ($child.LocalName -eq 'v') { $v = $child.InnerText } }
+                $val = switch ($t) {
+                    's' { $idx = 0; if ($null -ne $v -and [int]::TryParse($v, [ref]$idx) -and $idx -lt $shared.Count) { $shared[$idx] } else { '' } }
+                    'inlineStr' { (($c.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '') }
+                    'b' { if ($v -eq '1') { 'TRUE' } else { 'FALSE' } }
+                    default { if ($null -ne $v) { $v } else { '' } }
+                }
+                $cells.Add((([string]$val) -replace "[\t\r\n]+", ' '))
+            }
+            $line = ($cells -join "`t").TrimEnd("`t")
+            if ($line) { $null = $out.AppendLine($line) }
+        }
+    }
+
+    foreach ($e in @($Zip.Entries | Where-Object { $_.FullName -match '^xl/comments\d*\.xml$' } | Sort-Object FullName)) {
+        $null = $out.AppendLine("=== Comments ($($e.FullName)) ===")
+        foreach ($cm in (Read-ZipEntryXml -Entry $e).SelectNodes("//*[local-name()='comment']")) {
+            $txt = (($cm.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '')
+            $null = $out.AppendLine("$($cm.GetAttribute('ref')): $txt")
+        }
+    }
+    return $out.ToString().TrimEnd()
+}
+
+function Read-PptxText {
+    param($Zip)
+    $out = [System.Text.StringBuilder]::new()
+    $slides = @($Zip.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '(\d+)\.xml$').Groups[1].Value) })
+    foreach ($e in $slides) {
+        $num = [regex]::Match($e.FullName, '(\d+)\.xml$').Groups[1].Value
+        $null = $out.AppendLine("--- Slide $num ---")
+        foreach ($p in (Read-ZipEntryXml -Entry $e).SelectNodes("//*[local-name()='p']")) {
+            $line = Get-OoxmlParagraphLine -Paragraph $p
+            if (-not [string]::IsNullOrWhiteSpace($line)) { $null = $out.AppendLine($line) }
+        }
+        # Poznamky prednasejiciho (mapovani pres relace slidu)
+        $relEntry = $Zip.GetEntry("ppt/slides/_rels/slide$num.xml.rels")
+        if ($relEntry) {
+            foreach ($r in (Read-ZipEntryXml -Entry $relEntry).SelectNodes("//*[local-name()='Relationship']")) {
+                if ($r.GetAttribute('Type') -like '*/notesSlide') {
+                    $notesPath = 'ppt/notesSlides/' + [System.IO.Path]::GetFileName($r.GetAttribute('Target'))
+                    $ne = $Zip.GetEntry($notesPath)
+                    if ($ne) {
+                        $null = $out.AppendLine('[Notes]')
+                        foreach ($p in (Read-ZipEntryXml -Entry $ne).SelectNodes("//*[local-name()='p']")) {
+                            $line = Get-OoxmlParagraphLine -Paragraph $p
+                            if (-not [string]::IsNullOrWhiteSpace($line)) { $null = $out.AppendLine($line) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    foreach ($e in @($Zip.Entries | Where-Object { $_.FullName -match '^ppt/comments/[^/]+\.xml$' } | Sort-Object FullName)) {
+        $null = $out.AppendLine("--- Comments ($($e.FullName)) ---")
+        foreach ($t in (Read-ZipEntryXml -Entry $e).SelectNodes("//*[local-name()='text']")) { $null = $out.AppendLine($t.InnerText) }
+    }
+    return $out.ToString().TrimEnd()
+}
+
+# --- HTML / RTF -------------------------------------------------------------------------------------------------------
+
+function ConvertFrom-HtmlToText {
+    param([string]$Html)
+    $o = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::Singleline
+    $t = [regex]::Replace($Html, '<!--.*?-->', ' ', $o)
+    $t = [regex]::Replace($t, '<(script|style|head)\b[^>]*>.*?</\1\s*>', ' ', $o)
+    # Cile odkazu zustavaji viditelne (u phishingu a incidentu jsou dulezite)
+    $t = [regex]::Replace($t, '<a\s[^>]*?href\s*=\s*["'']?([^"''\s>]+)[^>]*>', ' [$1] ', $o)
+    $t = [regex]::Replace($t, '<br\s*/?>|</(?:p|div|tr|li|ul|ol|h[1-6]|table|blockquote|pre)\s*>', "`n", $o)
+    $t = [regex]::Replace($t, '</t[dh]\s*>', "`t", $o)
+    $t = [regex]::Replace($t, '<[^>]+>', '')
+    $t = [System.Net.WebUtility]::HtmlDecode($t)
+    $t = [regex]::Replace($t, '[ \u00A0\t]+\r?\n', "`n")
+    $t = [regex]::Replace($t, '(\r?\n){3,}', "`n`n")
+    return $t.Trim()
+}
+
+function ConvertFrom-RtfToText {
+    param([string]$Rtf)
+    $ignoreDest = @('fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object', 'themedata', 'datastore', 'latentstyles', 'listtable', 'listoverridetable', 'rsidtbl', 'generator', 'xmlnstbl', 'fldinst')
+    $cp = 1252
+    $cpm = [regex]::Match($Rtf, '\\ansicpg(\d+)')
+    if ($cpm.Success) { $cp = [int]$cpm.Groups[1].Value }
+    $enc = try { [System.Text.Encoding]::GetEncoding($cp) } catch { $script:Latin1 }
+
+    $sb = [System.Text.StringBuilder]::new()
+    $stack = [System.Collections.Generic.Stack[bool]]::new()
+    $ignore = $false
+    $uc = 1
+    $skip = 0
+    $groupStart = $false
+    $i = 0
+    $n = $Rtf.Length
+    while ($i -lt $n) {
+        $ch = $Rtf[$i]
+        if ($ch -eq '{') { $stack.Push($ignore); $i++; $groupStart = $true; continue }
+        if ($ch -eq '}') { if ($stack.Count -gt 0) { $ignore = $stack.Pop() }; $i++; $groupStart = $false; continue }
+        if ($ch -eq '\') {
+            $i++
+            if ($i -ge $n) { break }
+            $c = $Rtf[$i]
+            if ($c -eq '\' -or $c -eq '{' -or $c -eq '}') {
+                if (-not $ignore) { if ($skip -gt 0) { $skip-- } else { $null = $sb.Append($c) } }
+                $i++; $groupStart = $false; continue
+            }
+            if ($c -eq "'") {
+                if ($i + 2 -lt $n) {
+                    $hex = $Rtf.Substring($i + 1, 2)
+                    if (-not $ignore -and $hex -match '^[0-9A-Fa-f]{2}$') {
+                        if ($skip -gt 0) { $skip-- } else { $null = $sb.Append($enc.GetString([byte[]]@([Convert]::ToByte($hex, 16)))) }
+                    }
+                }
+                $i += 3; $groupStart = $false; continue
+            }
+            if ($c -eq '*') { $ignore = $true; $i++; $groupStart = $false; continue }
+            if ($c -match '[A-Za-z]') {
+                $j = $i
+                while ($j -lt $n -and $Rtf[$j] -match '[A-Za-z]') { $j++ }
+                $word = $Rtf.Substring($i, $j - $i)
+                $k = $j
+                if ($k -lt $n -and ($Rtf[$k] -eq '-' -or $Rtf[$k] -match '\d')) {
+                    $k++
+                    while ($k -lt $n -and $Rtf[$k] -match '\d') { $k++ }
+                }
+                $param = $Rtf.Substring($j, $k - $j)
+                if ($k -lt $n -and $Rtf[$k] -eq ' ') { $k++ }
+                $i = $k
+                if ($groupStart -and $ignoreDest -contains $word) { $ignore = $true }
+                $groupStart = $false
+                if (-not $ignore) {
+                    switch ($word) {
+                        { $_ -in 'par', 'line', 'sect', 'page', 'row' } { $null = $sb.Append("`n") }
+                        { $_ -in 'tab', 'cell' } { $null = $sb.Append("`t") }
+                        'u' {
+                            $code = 0
+                            if ([int]::TryParse($param, [ref]$code)) {
+                                if ($code -lt 0) { $code += 65536 }
+                                $null = $sb.Append([char]$code)
+                                $skip = $uc
+                            }
+                        }
+                        'uc' { $v = 0; if ([int]::TryParse($param, [ref]$v)) { $uc = $v } }
+                        'bullet' { $null = $sb.Append('*') }
+                        { $_ -in 'emdash', 'endash' } { $null = $sb.Append('-') }
+                        { $_ -in 'lquote', 'rquote' } { $null = $sb.Append("'") }
+                        { $_ -in 'ldblquote', 'rdblquote' } { $null = $sb.Append('"') }
+                    }
+                }
+                continue
+            }
+            if ($c -eq '~' -and -not $ignore) { $null = $sb.Append(' ') }
+            $i++; $groupStart = $false; continue
+        }
+        $i++
+        if ($ch -eq "`r" -or $ch -eq "`n") { continue }
+        $groupStart = $false
+        if (-not $ignore) { if ($skip -gt 0) { $skip-- } else { $null = $sb.Append($ch) } }
+    }
+    return ([regex]::Replace($sb.ToString(), '(\r?\n){3,}', "`n`n")).Trim()
+}
+
+# --- E-mail (.eml) ----------------------------------------------------------------------------------------------------
+
+function ConvertFrom-QuotedPrintableToBytes {
+    param([string]$Text, [bool]$HeaderMode = $false)
+    $t = $Text -replace '=\r?\n', ''
+    $bytes = [System.Collections.Generic.List[byte]]::new($t.Length)
+    $i = 0
+    while ($i -lt $t.Length) {
+        $ch = $t[$i]
+        if ($ch -eq '=' -and $i + 2 -lt $t.Length + 0 -and $t.Substring($i + 1, [Math]::Min(2, $t.Length - $i - 1)) -match '^[0-9A-Fa-f]{2}$') {
+            $bytes.Add([Convert]::ToByte($t.Substring($i + 1, 2), 16)); $i += 3
+        }
+        elseif ($HeaderMode -and $ch -eq '_') { $bytes.Add(0x20); $i++ }
+        else { $bytes.Add([byte]([int]$ch -band 0xFF)); $i++ }
+    }
+    return , $bytes.ToArray()
+}
+
+function ConvertFrom-MimeHeaderValue {
+    # RFC 2047 encoded-words (=?charset?B|Q?...?=); holy 8bit hlavicka se zkusi jako UTF-8
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
+    $v = [regex]::Replace($Value, '(\?=)\s+(=\?)', '$1$2')
+    if ($v -notmatch '=\?[^?\s]+\?[bBqQ]\?') {
+        if ($v -match '[\u0080-\u00FF]') {
+            try { return ([System.Text.UTF8Encoding]::new($false, $true)).GetString($script:Latin1.GetBytes($v)) } catch { return $v }
+        }
+        return $v
+    }
+    $ev = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        $enc = Get-EncodingOrDefault $m.Groups[1].Value
+        try {
+            if ($m.Groups[2].Value -in 'B', 'b') { $bytes = [Convert]::FromBase64String($m.Groups[3].Value) }
+            else { $bytes = ConvertFrom-QuotedPrintableToBytes -Text $m.Groups[3].Value -HeaderMode $true }
+            return $enc.GetString($bytes)
+        }
+        catch { return $m.Value }
+    }
+    return [regex]::Replace($v, '=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=', $ev)
+}
+
+function Split-MimeEntity {
+    param([string]$Raw)
+    $m = [regex]::Match($Raw, '\r?\n\r?\n')
+    $headText = if ($m.Success) { $Raw.Substring(0, $m.Index) } else { $Raw }
+    $body = if ($m.Success) { $Raw.Substring($m.Index + $m.Length) } else { '' }
+    $headText = [regex]::Replace($headText, '\r?\n[ \t]+', ' ')
+    $headers = @{}
+    foreach ($line in ($headText -split '\r?\n')) {
+        $hm = [regex]::Match($line, '^([^:\s]+):\s*(.*)$')
+        if ($hm.Success) {
+            $k = $hm.Groups[1].Value.ToLowerInvariant()
+            if (-not $headers.ContainsKey($k)) { $headers[$k] = $hm.Groups[2].Value }
+        }
+    }
+    return [pscustomobject]@{ Headers = $headers; Body = $body }
+}
+
+function Get-MimeParameter {
+    param([string]$HeaderValue, [string]$Name)
+    if ([string]::IsNullOrEmpty($HeaderValue)) { return $null }
+    $m = [regex]::Match($HeaderValue, "(?i)\b$Name\*?\s*=\s*(?:`"([^`"]*)`"|([^;\s]+))")
+    if (-not $m.Success) { return $null }
+    if ($m.Groups[1].Success) { return $m.Groups[1].Value }
+    return $m.Groups[2].Value
+}
+
+function Get-MimeText {
+    # Vraci @{ Text; IsHtml }; prilohy se jen vypisou do $Attachments (jejich obsah se necte)
+    param([string]$Raw, [System.Collections.Generic.List[string]]$Attachments, [int]$Depth = 0)
+    $ent = Split-MimeEntity -Raw $Raw
+    $h = $ent.Headers
+    $ctype = if ($h.ContainsKey('content-type')) { [string]$h['content-type'] } else { 'text/plain' }
+    $type = (($ctype -split ';')[0]).Trim().ToLowerInvariant()
+    $disp = if ($h.ContainsKey('content-disposition')) { [string]$h['content-disposition'] } else { '' }
+    $fname = Get-MimeParameter -HeaderValue $disp -Name 'filename'
+    if (-not $fname) { $fname = Get-MimeParameter -HeaderValue $ctype -Name 'name' }
+
+    if ($disp -match '(?i)^\s*attachment' -or $type -eq 'message/rfc822') {
+        $Attachments.Add($(if ($fname) { ConvertFrom-MimeHeaderValue $fname } else { "($type)" }))
+        return [pscustomobject]@{ Text = ''; IsHtml = $false }
+    }
+
+    if ($type -like 'multipart/*' -and $Depth -lt 12) {
+        $boundary = Get-MimeParameter -HeaderValue $ctype -Name 'boundary'
+        if (-not $boundary) { return [pscustomobject]@{ Text = ''; IsHtml = $false } }
+        $parts = [regex]::Split($ent.Body, '(?m)^--' + [regex]::Escape($boundary) + '(?:--)?[ \t]*\r?$')
+        $results = [System.Collections.Generic.List[object]]::new()
+        for ($i = 1; $i -lt $parts.Count; $i++) {
+            if ([string]::IsNullOrWhiteSpace($parts[$i])) { continue }
+            $results.Add((Get-MimeText -Raw ($parts[$i] -replace '^\r?\n', '') -Attachments $Attachments -Depth ($Depth + 1)))
+        }
+        $nonEmpty = @($results | Where-Object { -not [string]::IsNullOrWhiteSpace($_.Text) })
+        if ($type -eq 'multipart/alternative') {
+            $plain = @($nonEmpty | Where-Object { -not $_.IsHtml })
+            if ($plain.Count -gt 0) { return $plain[0] }
+            if ($nonEmpty.Count -gt 0) { return $nonEmpty[0] }
+            return [pscustomobject]@{ Text = ''; IsHtml = $false }
+        }
+        return [pscustomobject]@{ Text = (($nonEmpty | ForEach-Object { $_.Text }) -join "`n`n"); IsHtml = $false }
+    }
+
+    if ($type -eq 'text/plain' -or $type -eq 'text/html') {
+        $te = if ($h.ContainsKey('content-transfer-encoding')) { ([string]$h['content-transfer-encoding']).Trim().ToLowerInvariant() } else { '7bit' }
+        try {
+            $bytes = switch ($te) {
+                'base64' { [Convert]::FromBase64String(($ent.Body -replace '\s', '')) }
+                'quoted-printable' { ConvertFrom-QuotedPrintableToBytes -Text $ent.Body }
+                default { $script:Latin1.GetBytes($ent.Body) }
+            }
+        }
+        catch { $bytes = $script:Latin1.GetBytes($ent.Body) }
+        $enc = Get-EncodingOrDefault (Get-MimeParameter -HeaderValue $ctype -Name 'charset')
+        $text = $enc.GetString($bytes)
+        $isHtml = ($type -eq 'text/html')
+        if ($isHtml) { $text = ConvertFrom-HtmlToText -Html $text }
+        return [pscustomobject]@{ Text = $text; IsHtml = $isHtml }
+    }
+
+    if ($fname) { $Attachments.Add((ConvertFrom-MimeHeaderValue $fname)) }
+    return [pscustomobject]@{ Text = ''; IsHtml = $false }
+}
+
+function Read-EmlText {
+    param([byte[]]$Bytes)
+    $raw = $script:Latin1.GetString($Bytes)
+    $ent = Split-MimeEntity -Raw $raw
+    $out = [System.Text.StringBuilder]::new()
+    foreach ($name in 'From', 'To', 'Cc', 'Bcc', 'Reply-To', 'Date', 'Subject') {
+        $k = $name.ToLowerInvariant()
+        if ($ent.Headers.ContainsKey($k)) { $null = $out.AppendLine("${name}: $(ConvertFrom-MimeHeaderValue ([string]$ent.Headers[$k]))") }
+    }
+    $attachments = [System.Collections.Generic.List[string]]::new()
+    $body = Get-MimeText -Raw $raw -Attachments $attachments
+    $null = $out.AppendLine()
+    $null = $out.AppendLine($body.Text.Trim())
+    if ($attachments.Count -gt 0) { $null = $out.AppendLine(); $null = $out.AppendLine("Attachments: $($attachments -join ', ')") }
+    return $out.ToString().TrimEnd()
+}
+
+# --- Outlook .msg (OLE compound file, bez Outlooku) ------------------------------------------------------------------------
+
+function Read-CfbChain {
+    param([byte[]]$B, [long[]]$Fat, [int]$SecSize, [long]$Start, [long]$Size = -1)
+    $ms = [System.IO.MemoryStream]::new()
+    $s = $Start
+    $count = 0
+    while ($s -lt 4294967294 -and $s -lt $Fat.Length -and $count -le $Fat.Length) {
+        $off = ($s + 1) * $SecSize
+        if ($off + $SecSize -gt $B.Length) { break }
+        $ms.Write($B, [int]$off, $SecSize)
+        $s = $Fat[$s]
+        $count++
+    }
+    $out = $ms.ToArray()
+    $ms.Dispose()
+    if ($Size -ge 0 -and $Size -lt $out.Length) {
+        $trim = New-Object byte[] $Size
+        [Array]::Copy($out, $trim, $Size)
+        return , $trim
+    }
+    return , $out
+}
+
+function Read-CfbFile {
+    param([byte[]]$B)
+    $sig = 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1
+    if ($B.Length -lt 512) { throw 'Not an OLE compound file (.msg): file too small.' }
+    for ($i = 0; $i -lt 8; $i++) { if ($B[$i] -ne $sig[$i]) { throw 'Not an OLE compound file (.msg): bad signature.' } }
+    $secSize = 1 -shl [BitConverter]::ToUInt16($B, 30)
+    $miniSize = 1 -shl [BitConverter]::ToUInt16($B, 32)
+    $dirStart = [long][BitConverter]::ToUInt32($B, 48)
+    $miniCutoff = [long][BitConverter]::ToUInt32($B, 56)
+    $miniFatStart = [long][BitConverter]::ToUInt32($B, 60)
+    $difatStart = [long][BitConverter]::ToUInt32($B, 68)
+    $numDifat = [long][BitConverter]::ToUInt32($B, 72)
+
+    $fatSecs = [System.Collections.Generic.List[long]]::new()
+    for ($i = 0; $i -lt 109; $i++) {
+        $v = [long][BitConverter]::ToUInt32($B, 76 + 4 * $i)
+        if ($v -ne 4294967295) { $fatSecs.Add($v) }
+    }
+    $d = $difatStart
+    $guard = 0
+    while ($d -lt 4294967294 -and $guard -le $numDifat) {
+        $off = ($d + 1) * $secSize
+        if ($off + $secSize -gt $B.Length) { break }
+        for ($i = 0; $i -lt ($secSize / 4 - 1); $i++) {
+            $v = [long][BitConverter]::ToUInt32($B, [int]($off + 4 * $i))
+            if ($v -ne 4294967295) { $fatSecs.Add($v) }
+        }
+        $d = [long][BitConverter]::ToUInt32($B, [int]($off + $secSize - 4))
+        $guard++
+    }
+    $per = $secSize / 4
+    $fat = New-Object 'long[]' ($fatSecs.Count * $per)
+    for ($f = 0; $f -lt $fatSecs.Count; $f++) {
+        $off = ($fatSecs[$f] + 1) * $secSize
+        if ($off + $secSize -gt $B.Length) { continue }
+        for ($i = 0; $i -lt $per; $i++) { $fat[$f * $per + $i] = [long][BitConverter]::ToUInt32($B, [int]($off + 4 * $i)) }
+    }
+
+    $dir = Read-CfbChain -B $B -Fat $fat -SecSize $secSize -Start $dirStart
+    $entries = [System.Collections.Generic.List[object]]::new()
+    for ($o = 0; $o + 128 -le $dir.Length; $o += 128) {
+        $nameLen = [BitConverter]::ToUInt16($dir, $o + 64)
+        $name = if ($nameLen -ge 2) { [System.Text.Encoding]::Unicode.GetString($dir, $o, $nameLen - 2) } else { '' }
+        $entries.Add([pscustomobject]@{
+                Name  = $name
+                Type  = $dir[$o + 66]
+                Left  = [long][BitConverter]::ToUInt32($dir, $o + 68)
+                Right = [long][BitConverter]::ToUInt32($dir, $o + 72)
+                Child = [long][BitConverter]::ToUInt32($dir, $o + 76)
+                Start = [long][BitConverter]::ToUInt32($dir, $o + 116)
+                Size  = [long][BitConverter]::ToUInt32($dir, $o + 120)
+            })
+    }
+    if ($entries.Count -eq 0) { throw 'Invalid .msg: empty directory.' }
+    $root = $entries[0]
+    $miniStream = Read-CfbChain -B $B -Fat $fat -SecSize $secSize -Start $root.Start -Size $root.Size
+    $miniFatBytes = Read-CfbChain -B $B -Fat $fat -SecSize $secSize -Start $miniFatStart
+    $miniFat = New-Object 'long[]' ([int]($miniFatBytes.Length / 4))
+    for ($i = 0; $i -lt $miniFat.Length; $i++) { $miniFat[$i] = [long][BitConverter]::ToUInt32($miniFatBytes, 4 * $i) }
+
+    # Strom adresaru (cervenocerny strom sourozencu) -> cesty
+    $paths = @{}
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    $stack.Push(@($root.Child, ''))
+    $visited = 0
+    while ($stack.Count -gt 0 -and $visited -lt 200000) {
+        $item = $stack.Pop()
+        $id = $item[0]
+        if ($id -eq 4294967295 -or $id -ge $entries.Count) { continue }
+        $visited++
+        $e = $entries[[int]$id]
+        $path = "$($item[1])$($e.Name)"
+        $paths[$path] = $e
+        $stack.Push(@($e.Left, $item[1]))
+        $stack.Push(@($e.Right, $item[1]))
+        if ($e.Type -eq 1) { $stack.Push(@($e.Child, "$path/")) }
+    }
+    return [pscustomobject]@{ B = $B; Fat = $fat; SecSize = $secSize; MiniFat = $miniFat; MiniStream = $miniStream; MiniSize = $miniSize; Cutoff = $miniCutoff; Paths = $paths }
+}
+
+function Get-CfbStreamBytes {
+    param($Ctx, $Entry)
+    if ($Entry.Size -ge $Ctx.Cutoff) {
+        return , (Read-CfbChain -B $Ctx.B -Fat $Ctx.Fat -SecSize $Ctx.SecSize -Start $Entry.Start -Size $Entry.Size)
+    }
+    $ms = [System.IO.MemoryStream]::new()
+    $s = $Entry.Start
+    $count = 0
+    while ($s -lt 4294967294 -and $s -lt $Ctx.MiniFat.Length -and $count -le $Ctx.MiniFat.Length) {
+        $off = $s * $Ctx.MiniSize
+        if ($off + $Ctx.MiniSize -gt $Ctx.MiniStream.Length) { break }
+        $ms.Write($Ctx.MiniStream, [int]$off, $Ctx.MiniSize)
+        $s = $Ctx.MiniFat[$s]
+        $count++
+    }
+    $out = $ms.ToArray()
+    $ms.Dispose()
+    if ($Entry.Size -lt $out.Length) {
+        $trim = New-Object byte[] $Entry.Size
+        [Array]::Copy($out, $trim, $Entry.Size)
+        return , $trim
+    }
+    return , $out
+}
+
+function Get-MsgString {
+    param($Ctx, [string]$Prefix, [string]$Tag)
+    foreach ($suffix in '001F', '001E') {
+        $p = "${Prefix}__substg1.0_${Tag}${suffix}"
+        if ($Ctx.Paths.ContainsKey($p)) {
+            $data = Get-CfbStreamBytes -Ctx $Ctx -Entry $Ctx.Paths[$p]
+            $enc = if ($suffix -eq '001F') { [System.Text.Encoding]::Unicode } else { [System.Text.Encoding]::Default }
+            return $enc.GetString($data).TrimEnd([char]0)
+        }
+    }
+    return $null
+}
+
+function Read-MsgText {
+    param([byte[]]$Bytes)
+    $ctx = Read-CfbFile -B $Bytes
+    $out = [System.Text.StringBuilder]::new()
+
+    $from = Get-MsgString $ctx '' '0C1A'
+    $fromMail = Get-MsgString $ctx '' '5D01'
+    if (-not $fromMail) { $fromMail = Get-MsgString $ctx '' '0C1F' }
+    $fromLine = (@($from, $(if ($fromMail) { "<$fromMail>" })) | Where-Object { $_ }) -join ' '
+    if ($fromLine) { $null = $out.AppendLine("From: $fromLine") }
+    $to = Get-MsgString $ctx '' '0E04'
+    if ($to) { $null = $out.AppendLine("To: $to") }
+    $cc = Get-MsgString $ctx '' '0E03'
+    if ($cc) { $null = $out.AppendLine("Cc: $cc") }
+    $headers = Get-MsgString $ctx '' '007D'
+    if ($headers) {
+        $dm = [regex]::Match($headers, '(?im)^Date:\s*(.+)$')
+        if ($dm.Success) { $null = $out.AppendLine("Date: $($dm.Groups[1].Value.Trim())") }
+    }
+    $subject = Get-MsgString $ctx '' '0037'
+    if ($subject) { $null = $out.AppendLine("Subject: $subject") }
+
+    # Adresy prijemcu (e-maily jsou citliva data, proto je vypisujeme, aby je anonymizace zachytila)
+    $recips = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in @($ctx.Paths.Keys | Where-Object { $_ -match '^__recip_version1\.0_#[0-9A-Fa-f]{8}$' } | Sort-Object)) {
+        $pre = "$key/"
+        $nm = Get-MsgString $ctx $pre '3001'
+        $addr = Get-MsgString $ctx $pre '39FE'
+        if (-not $addr) { $addr = Get-MsgString $ctx $pre '3003' }
+        $r = (@($nm, $(if ($addr) { "<$addr>" })) | Where-Object { $_ }) -join ' '
+        if ($r) { $recips.Add($r) }
+    }
+    if ($recips.Count -gt 0) { $null = $out.AppendLine("Recipients: $($recips -join '; ')") }
+
+    $body = Get-MsgString $ctx '' '1000'
+    if ([string]::IsNullOrWhiteSpace($body)) {
+        $html = Get-MsgString $ctx '' '1013'
+        if (-not $html -and $ctx.Paths.ContainsKey('__substg1.0_10130102')) {
+            $hb = Get-CfbStreamBytes -Ctx $ctx -Entry $ctx.Paths['__substg1.0_10130102']
+            try { $html = ([System.Text.UTF8Encoding]::new($false, $true)).GetString($hb) } catch { $html = [System.Text.Encoding]::Default.GetString($hb) }
+        }
+        if ($html) { $body = ConvertFrom-HtmlToText -Html $html }
+        elseif ($ctx.Paths.ContainsKey('__substg1.0_10090102')) { Add-InputNote 'The message body is stored only as compressed RTF, which is not supported; headers were read but the body was not.' }
+    }
+    $null = $out.AppendLine()
+    if ($body) { $null = $out.AppendLine($body.Trim()) }
+
+    $att = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in @($ctx.Paths.Keys | Where-Object { $_ -match '^__attach_version1\.0_#[0-9A-Fa-f]{8}$' } | Sort-Object)) {
+        $a = Get-MsgString $ctx "$key/" '3707'
+        if (-not $a) { $a = Get-MsgString $ctx "$key/" '3704' }
+        if (-not $a) { $a = Get-MsgString $ctx "$key/" '3001' }
+        if ($a) { $att.Add($a) }
+    }
+    if ($att.Count -gt 0) { $null = $out.AppendLine(); $null = $out.AppendLine("Attachments: $($att -join ', ')") }
+    return $out.ToString().TrimEnd()
+}
+
+# --- PDF --------------------------------------------------------------------------------------------------------------
+
+function Expand-PdfFlate {
+    param([string]$Data)
+    $bytes = $script:Latin1.GetBytes($Data)
+    if ($bytes.Length -lt 3) { return $null }
+    $ms = [System.IO.MemoryStream]::new($bytes, 2, $bytes.Length - 2)
+    $ds = [System.IO.Compression.DeflateStream]::new($ms, [System.IO.Compression.CompressionMode]::Decompress)
+    $out = [System.IO.MemoryStream]::new()
+    try {
+        $buf = New-Object byte[] 81920
+        $total = 0L
+        while (($n = $ds.Read($buf, 0, $buf.Length)) -gt 0) {
+            $total += $n
+            if ($total -gt $script:MaxExpandedBytes) { throw 'PDF stream exceeds the safety limit.' }
+            $out.Write($buf, 0, $n)
+        }
+    }
+    catch {
+        # Poskozeny konec proudu: zachovat, co se podarilo rozbalit
+        if ($out.Length -eq 0) { return $null }
+    }
+    finally { $ds.Dispose(); $ms.Dispose() }
+    $res = $script:Latin1.GetString($out.ToArray())
+    $out.Dispose()
+    return $res
+}
+
+function Split-PdfObject {
+    param([string]$Body)
+    $m = [regex]::Match($Body, 'stream\r?\n')
+    if (-not $m.Success) { return [pscustomobject]@{ Dict = $Body; Data = $null } }
+    $start = $m.Index + $m.Length
+    $e = $Body.LastIndexOf('endstream', [StringComparison]::Ordinal)
+    if ($e -lt $start) { $e = $Body.Length }
+    return [pscustomobject]@{ Dict = $Body.Substring(0, $m.Index); Data = $Body.Substring($start, $e - $start) }
+}
+
+function Get-PdfStreamText {
+    param($Obj)
+    if ($null -eq $Obj.Data) { return $null }
+    $f = ''
+    $fm = [regex]::Match($Obj.Dict, '/Filter\s*(\[[^\]]*\]|/\w+)')
+    if ($fm.Success) { $f = $fm.Groups[1].Value }
+    if ($f -eq '') { return $Obj.Data }
+    if ($f -match '^\[?\s*/(?:FlateDecode|Fl)\s*\]?$') { return Expand-PdfFlate -Data $Obj.Data }
+    return $null
+}
+
+function Get-PdfBalanced {
+    param([string]$Text, [int]$Start)
+    $depth = 0
+    $i = $Start
+    $n = $Text.Length
+    while ($i -lt $n - 1) {
+        if ($Text[$i] -eq '<' -and $Text[$i + 1] -eq '<') { $depth++; $i += 2 }
+        elseif ($Text[$i] -eq '>' -and $Text[$i + 1] -eq '>') {
+            $depth--; $i += 2
+            if ($depth -eq 0) { return $Text.Substring($Start, $i - $Start) }
+        }
+        else { $i++ }
+    }
+    return $Text.Substring($Start)
+}
+
+function Get-PdfDictAfterKey {
+    param([hashtable]$Objs, [string]$Text, [string]$Key)
+    $m = [regex]::Match($Text, "/$Key\s*(<<|\d+\s+\d+\s+R)")
+    if (-not $m.Success) { return $null }
+    if ($m.Groups[1].Value -eq '<<') { return (Get-PdfBalanced -Text $Text -Start $m.Groups[1].Index) }
+    $num = [int][regex]::Match($m.Groups[1].Value, '^\d+').Value
+    if ($Objs.ContainsKey($num)) { return $Objs[$num].Dict }
+    return $null
+}
+
+function ConvertFrom-PdfHexUtf16 {
+    param([string]$Hex)
+    if ($Hex.Length -le 2) { return [string][char][Convert]::ToInt32($(if ($Hex) { $Hex } else { '0' }), 16) }
+    if ($Hex.Length % 4 -ne 0) { $Hex = $Hex.PadRight([int][Math]::Ceiling($Hex.Length / 4.0) * 4, '0') }
+    $b = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+    return [System.Text.Encoding]::BigEndianUnicode.GetString($b)
+}
+
+function ConvertFrom-PdfCMap {
+    param([string]$Text)
+    $map = [System.Collections.Generic.Dictionary[int, string]]::new()
+    $codeBytes = 1
+    $cs = [regex]::Match($Text, 'begincodespacerange\s*<([0-9A-Fa-f]+)>')
+    if ($cs.Success) { $codeBytes = [Math]::Max(1, [int]($cs.Groups[1].Value.Length / 2)) }
+    foreach ($blk in [regex]::Matches($Text, 'beginbfchar(.*?)endbfchar', 'Singleline')) {
+        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>')) {
+            $map[[Convert]::ToInt32($p.Groups[1].Value, 16)] = ConvertFrom-PdfHexUtf16 -Hex $p.Groups[2].Value
+        }
+    }
+    foreach ($blk in [regex]::Matches($Text, 'beginbfrange(.*?)endbfrange', 'Singleline')) {
+        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f]*>|\[[^\]]*\])')) {
+            $lo = [Convert]::ToInt32($p.Groups[1].Value, 16)
+            $hi = [Convert]::ToInt32($p.Groups[2].Value, 16)
+            if ($hi -lt $lo -or ($hi - $lo) -gt 65535) { continue }
+            $dst = $p.Groups[3].Value
+            if ($dst.StartsWith('<')) {
+                $base = ConvertFrom-PdfHexUtf16 -Hex $dst.Trim('<', '>')
+                if ($base.Length -eq 0) { continue }
+                $prefix = $base.Substring(0, $base.Length - 1)
+                $last = [int]$base[$base.Length - 1]
+                for ($c = $lo; $c -le $hi; $c++) { $map[$c] = $prefix + [char]($last + $c - $lo) }
+            }
+            else {
+                $idx = 0
+                foreach ($el in [regex]::Matches($dst, '<([0-9A-Fa-f]*)>')) { $map[$lo + $idx] = ConvertFrom-PdfHexUtf16 -Hex $el.Groups[1].Value; $idx++ }
+            }
+        }
+    }
+    return [pscustomobject]@{ Map = $map; CodeBytes = $codeBytes }
+}
+
+function ConvertFrom-PdfStringToken {
+    # Vraci @{ Text; Good; Bad } - Bad = znaky, ktere nelze spolehlive prevest (pismo bez ToUnicode mapy)
+    param([string]$Token, $Font)
+    $bytes = [System.Collections.Generic.List[byte]]::new()
+    if ($Token.StartsWith('(')) {
+        $s = $Token.Substring(1, $Token.Length - 2)
+        $i = 0
+        while ($i -lt $s.Length) {
+            $ch = $s[$i]
+            if ($ch -eq '\' -and $i + 1 -lt $s.Length) {
+                $i++
+                $c = $s[$i]
+                switch -Regex ($c) {
+                    'n' { $bytes.Add(10); $i++ }
+                    'r' { $bytes.Add(13); $i++ }
+                    't' { $bytes.Add(9); $i++ }
+                    'b' { $bytes.Add(8); $i++ }
+                    'f' { $bytes.Add(12); $i++ }
+                    '[0-7]' {
+                        $j = $i; $oct = ''
+                        while ($j -lt $s.Length -and $oct.Length -lt 3 -and $s[$j] -match '[0-7]') { $oct += $s[$j]; $j++ }
+                        $bytes.Add([byte]([Convert]::ToInt32($oct, 8) -band 0xFF)); $i = $j
+                    }
+                    '[\r\n]' { $i++; if ($c -eq "`r" -and $i -lt $s.Length -and $s[$i] -eq "`n") { $i++ } }
+                    default { $bytes.Add([byte]([int]$c -band 0xFF)); $i++ }
+                }
+            }
+            else { $bytes.Add([byte]([int]$ch -band 0xFF)); $i++ }
+        }
+    }
+    else {
+        $hex = ($Token.Trim('<', '>') -replace '\s', '')
+        if ($hex.Length % 2 -eq 1) { $hex += '0' }
+        for ($i = 0; $i -lt $hex.Length; $i += 2) { $bytes.Add([Convert]::ToByte($hex.Substring($i, 2), 16)) }
+    }
+
+    $sb = [System.Text.StringBuilder]::new()
+    $good = 0
+    $bad = 0
+    if ($Font -and $Font.Cmap) {
+        $cb = $Font.Cmap.CodeBytes
+        for ($i = 0; $i + $cb -le $bytes.Count; $i += $cb) {
+            $code = 0
+            for ($k = 0; $k -lt $cb; $k++) { $code = ($code -shl 8) -bor $bytes[$i + $k] }
+            $mapped = $null
+            if ($Font.Cmap.Map.TryGetValue($code, [ref]$mapped)) { $null = $sb.Append($mapped); $good += $mapped.Length } else { $bad++ }
+        }
+    }
+    elseif ($Font -and $Font.IsType0) {
+        $bad = $bytes.Count
+    }
+    else {
+        $txt = [System.Text.Encoding]::GetEncoding(1252).GetString($bytes.ToArray())
+        $txt = [regex]::Replace($txt, '[\x00-\x08\x0B-\x1F]', '')
+        $null = $sb.Append($txt)
+        $good = $txt.Length
+    }
+    return [pscustomobject]@{ Text = $sb.ToString(); Good = $good; Bad = $bad }
+}
+
+function Get-PdfFormsContent {
+    # Text ve Form XObjectech (casty u tiskopisu a sablon): obsah se pripoji ke strance, jejich pisma dostanou unikatni nazvy
+    param([hashtable]$Objs, [string]$ResText, [hashtable]$Fonts, [hashtable]$Seen, [int]$Depth)
+    if ($Depth -ge 4) { return '' }
+    $xd = Get-PdfDictAfterKey -Objs $Objs -Text $ResText -Key 'XObject'
+    if (-not $xd) { return '' }
+    $sb = [System.Text.StringBuilder]::new()
+    foreach ($m in [regex]::Matches($xd, '/([^\s/<>\[\]()%]+)\s+(\d+)\s+\d+\s+R')) {
+        $num = [int]$m.Groups[2].Value
+        if ($Seen.ContainsKey($num) -or -not $Objs.ContainsKey($num)) { continue }
+        $o = $Objs[$num]
+        if ($o.Dict -notmatch '/Subtype\s*/Form') { continue }
+        $Seen[$num] = $true
+        $txt = Get-PdfStreamText -Obj $o
+        if (-not $txt) { continue }
+        $own = Get-PdfDictAfterKey -Objs $Objs -Text $o.Dict -Key 'Resources'
+        $nested = ''
+        if ($own) {
+            $prefix = "FX${num}_"
+            $fd = Get-PdfDictAfterKey -Objs $Objs -Text $own -Key 'Font'
+            if ($fd) { foreach ($fm in [regex]::Matches($fd, '/([^\s/<>\[\]()%]+)\s+(\d+)\s+\d+\s+R')) { $Fonts[$prefix + $fm.Groups[1].Value] = [int]$fm.Groups[2].Value } }
+            $txt = [regex]::Replace($txt, '/([^\s/<>\[\]()%]+)(\s+[-\d.]+\s+Tf)', "/$prefix`$1`$2")
+            $nested = Get-PdfFormsContent -Objs $Objs -ResText $own -Fonts $Fonts -Seen $Seen -Depth ($Depth + 1)
+        }
+        $null = $sb.Append($txt).Append("`n").Append($nested)
+    }
+    return $sb.ToString()
+}
+
+function Read-PdfTextBuiltin {
+    param([byte[]]$Bytes)
+    $s = $script:Latin1.GetString($Bytes)
+    if ($s -match '/Encrypt\s*(?:\d+\s+\d+\s+R|<<)') { throw 'The PDF is encrypted/password protected.' }
+
+    $objs = @{}
+    foreach ($m in [regex]::Matches($s, '(?<!\d)(\d{1,7})\s+(\d{1,5})\s+obj\b')) {
+        $start = $m.Index + $m.Length
+        $end = $s.IndexOf('endobj', $start, [StringComparison]::Ordinal)
+        if ($end -lt 0) { $end = $s.Length }
+        $objs[[int]$m.Groups[1].Value] = Split-PdfObject -Body $s.Substring($start, $end - $start)
+    }
+    foreach ($k in @($objs.Keys)) {
+        $o = $objs[$k]
+        if ($o.Dict -notmatch '/Type\s*/ObjStm') { continue }
+        $dec = Get-PdfStreamText -Obj $o
+        $nm = [regex]::Match($o.Dict, '/N\s+(\d+)')
+        $fm = [regex]::Match($o.Dict, '/First\s+(\d+)')
+        if (-not $dec -or -not $nm.Success -or -not $fm.Success) { continue }
+        $count = [int]$nm.Groups[1].Value
+        $first = [int]$fm.Groups[1].Value
+        $hdr = [regex]::Matches($dec.Substring(0, [Math]::Min($first, $dec.Length)), '\d+')
+        for ($i = 0; $i -lt $count -and (2 * $i + 1) -lt $hdr.Count; $i++) {
+            $num = [int]$hdr[2 * $i].Value
+            $off = [int]$hdr[2 * $i + 1].Value
+            $next = if ((2 * $i + 3) -lt $hdr.Count) { [int]$hdr[2 * $i + 3].Value } else { $dec.Length - $first }
+            if ($first + $next -gt $dec.Length) { $next = $dec.Length - $first }
+            if ($next -le $off) { continue }
+            if (-not $objs.ContainsKey($num)) { $objs[$num] = [pscustomobject]@{ Dict = $dec.Substring($first + $off, $next - $off); Data = $null } }
+        }
+    }
+
+    # Poradi stranek ze stromu /Pages (zaloha: objekty /Type /Page podle cisla)
+    $pages = [System.Collections.Generic.List[int]]::new()
+    $roots = [regex]::Matches($s, '/Root\s+(\d+)\s+\d+\s+R')
+    if ($roots.Count -gt 0) {
+        $rootNum = [int]$roots[$roots.Count - 1].Groups[1].Value
+        if ($objs.ContainsKey($rootNum)) {
+            $pm = [regex]::Match($objs[$rootNum].Dict, '/Pages\s+(\d+)\s+\d+\s+R')
+            if ($pm.Success) {
+                $stack = [System.Collections.Generic.Stack[int]]::new()
+                $stack.Push([int]$pm.Groups[1].Value)
+                $seen = @{}
+                while ($stack.Count -gt 0 -and $seen.Count -lt 100000) {
+                    $n = $stack.Pop()
+                    if ($seen.ContainsKey($n) -or -not $objs.ContainsKey($n)) { continue }
+                    $seen[$n] = $true
+                    $d = $objs[$n].Dict
+                    $km = [regex]::Match($d, '/Kids\s*\[([^\]]*)\]')
+                    if ($km.Success) {
+                        $kids = [regex]::Matches($km.Groups[1].Value, '(\d+)\s+\d+\s+R')
+                        for ($i = $kids.Count - 1; $i -ge 0; $i--) { $stack.Push([int]$kids[$i].Groups[1].Value) }
+                    }
+                    else { $pages.Add($n) }
+                }
+            }
+        }
+    }
+    if ($pages.Count -eq 0) {
+        foreach ($k in @($objs.Keys | Sort-Object)) { if ($objs[$k].Dict -match '/Type\s*/Page(?![s\w])') { $pages.Add([int]$k) } }
+    }
+
+    $fontCache = @{}
+    $getFont = {
+        param([int]$FontNum)
+        if ($fontCache.ContainsKey($FontNum)) { return $fontCache[$FontNum] }
+        $info = [pscustomobject]@{ Cmap = $null; IsType0 = $false }
+        if ($objs.ContainsKey($FontNum)) {
+            $fd = $objs[$FontNum].Dict
+            $info.IsType0 = ($fd -match '/Subtype\s*/Type0')
+            $tm = [regex]::Match($fd, '/ToUnicode\s+(\d+)\s+\d+\s+R')
+            if ($tm.Success -and $objs.ContainsKey([int]$tm.Groups[1].Value)) {
+                $cm = Get-PdfStreamText -Obj $objs[[int]$tm.Groups[1].Value]
+                if ($cm) { $info.Cmap = ConvertFrom-PdfCMap -Text $cm }
+            }
+        }
+        $fontCache[$FontNum] = $info
+        return $info
+    }
+
+    $tokRx = [regex]::new('(?s)(?<s>\((?:\\.|[^\\()])*\))|(?<h><[0-9A-Fa-f\s]*>)|(?<n>/[^\s/<>\[\]()%]*)|(?<d>[-+]?(?:\d+\.?\d*|\.\d+))|(?<o>[A-Za-z*''"]+)|(?<b>[\[\]])')
+    $out = [System.Text.StringBuilder]::new()
+    $good = 0
+    $bad = 0
+    foreach ($pageNum in $pages) {
+        # Pisma stranky (zdedena /Resources pres /Parent)
+        $fonts = @{}
+        $pageRes = $null
+        $node = $pageNum
+        for ($depth = 0; $depth -lt 12 -and $node; $depth++) {
+            $nd = $objs[$node].Dict
+            $res = Get-PdfDictAfterKey -Objs $objs -Text $nd -Key 'Resources'
+            if ($res) {
+                $pageRes = $res
+                $fdict = Get-PdfDictAfterKey -Objs $objs -Text $res -Key 'Font'
+                if ($fdict) { foreach ($fm in [regex]::Matches($fdict, '/([^\s/<>\[\]()%]+)\s+(\d+)\s+\d+\s+R')) { $fonts[$fm.Groups[1].Value] = [int]$fm.Groups[2].Value } }
+                break
+            }
+            $pm = [regex]::Match($nd, '/Parent\s+(\d+)\s+\d+\s+R')
+            $node = if ($pm.Success -and $objs.ContainsKey([int]$pm.Groups[1].Value)) { [int]$pm.Groups[1].Value } else { 0 }
+        }
+
+        $content = [System.Text.StringBuilder]::new()
+        $cm = [regex]::Match($objs[$pageNum].Dict, '/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)')
+        if ($cm.Success) {
+            foreach ($r in [regex]::Matches($cm.Groups[1].Value, '(\d+)\s+\d+\s+R')) {
+                $cn = [int]$r.Groups[1].Value
+                if ($objs.ContainsKey($cn)) { $txt = Get-PdfStreamText -Obj $objs[$cn]; if ($txt) { $null = $content.Append($txt).Append("`n") } }
+            }
+        }
+        if ($pageRes) { $null = $content.Append((Get-PdfFormsContent -Objs $objs -ResText $pageRes -Fonts $fonts -Seen @{} -Depth 0)) }
+
+        $pageSb = [System.Text.StringBuilder]::new()
+        $font = $null
+        $lastName = ''
+        $lastY = $null
+        foreach ($blk in [regex]::Matches($content.ToString(), '(?s)\bBT\b(.*?)\bET\b')) {
+            $pending = [System.Text.StringBuilder]::new()
+            $nums = [System.Collections.Generic.List[double]]::new()
+            $inArray = $false
+            foreach ($t in $tokRx.Matches($blk.Groups[1].Value)) {
+                if ($t.Groups['s'].Success -or $t.Groups['h'].Success) {
+                    $r = ConvertFrom-PdfStringToken -Token $t.Value -Font $font
+                    $null = $pending.Append($r.Text); $good += $r.Good; $bad += $r.Bad
+                }
+                elseif ($t.Groups['n'].Success) { $lastName = $t.Value.Substring(1) }
+                elseif ($t.Groups['d'].Success) {
+                    $v = [double]::Parse($t.Value, [System.Globalization.CultureInfo]::InvariantCulture)
+                    if ($inArray) { if ($v -lt -200) { $null = $pending.Append(' ') } } else { $nums.Add($v) }
+                }
+                elseif ($t.Groups['b'].Success) { $inArray = ($t.Value -eq '[') }
+                elseif ($t.Groups['o'].Success) {
+                    switch -CaseSensitive ($t.Value) {
+                        'Tf' { $fn = $fonts[$lastName]; $font = if ($fn) { & $getFont $fn } else { $null } }
+                        { $_ -in 'Tj', 'TJ' } { $null = $pageSb.Append($pending.ToString()); $null = $pending.Clear() }
+                        { $_ -in "'", '"' } { $null = $pageSb.Append("`n").Append($pending.ToString()); $null = $pending.Clear() }
+                        { $_ -in 'Td', 'TD' } {
+                            # Posun na stejnem radku nevklada mezeru: mezery jsou v textu (nebo v TJ mezerach) a diakritika byva samostatny run
+                            if ($nums.Count -ge 2 -and [Math]::Abs($nums[$nums.Count - 1]) -gt 0.5) { $null = $pageSb.Append("`n") }
+                        }
+                        'T*' { $null = $pageSb.Append("`n") }
+                        'Tm' {
+                            if ($nums.Count -ge 6) {
+                                $y = $nums[5]
+                                if ($null -ne $lastY -and [Math]::Abs($y - $lastY) -gt 1) { $null = $pageSb.Append("`n") }
+                                $lastY = $y
+                            }
+                        }
+                    }
+                    $nums.Clear()
+                    $inArray = $false
+                }
+            }
+            $null = $pageSb.Append("`n")
+        }
+        $pt = [regex]::Replace($pageSb.ToString(), '[ \t]{2,}', ' ')
+        $pt = [regex]::Replace($pt, '[ \t]*\n[ \t]*', "`n").Trim()
+        if ($pt) { $null = $out.AppendLine($pt).AppendLine() }
+    }
+
+    $total = $good + $bad
+    if ($total -eq 0) {
+        throw 'The PDF has no extractable text layer (scanned/image-only or form-only PDF).'
+    }
+    if ($good -lt 10 -or (($bad / $total) -gt 0.2)) {
+        throw 'The built-in PDF reader could not extract reliable text (fonts without a Unicode map).'
+    }
+    return $out.ToString().TrimEnd()
+}
+
+function Read-PdfViaTool {
+    param([string]$Path, [string]$ExePath)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($ExePath, "-enc UTF-8 -layout `"$Path`" -")
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $text = $p.StandardOutput.ReadToEnd()
+        if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'pdftotext timed out.' }
+        if ($p.ExitCode -ne 0) { throw "pdftotext failed (exit $($p.ExitCode)): $($errTask.Result.Trim())" }
+        return $text
+    }
+    finally { $p.Dispose() }
+}
+
+function Read-PdfViaWord {
+    param([string]$Path)
+    $word = $null
+    $doc = $null
+    try {
+        $word = New-Object -ComObject Word.Application
+        $word.Visible = $false
+        $word.DisplayAlerts = 0
+        # FileName, ConfirmConversions, ReadOnly, AddToRecentFiles
+        $doc = $word.Documents.Open($Path, $false, $true, $false)
+        $text = [string]$doc.Content.Text
+        return ($text -replace "`a", "`t" -replace "`r", "`n" -replace "`f", "`n")
+    }
+    finally {
+        if ($doc) { try { $doc.Close($false) } catch { Write-Verbose "Word document close failed: $($_.Exception.Message)" }; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc) }
+        if ($word) { try { $word.Quit() } catch { Write-Verbose "Word quit failed: $($_.Exception.Message)" }; [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) }
+    }
+}
+
+function Read-PdfText {
+    # Poradi: pdftotext (pokud existuje) -> vestavena ctecka -> Word (pokud je dostupny a povolen); nikdy tiche prazdne selhani
+    param([string]$Path, [byte[]]$Bytes)
+    $cfg = Get-SecMaskConfig
+    $errors = [System.Collections.Generic.List[string]]::new()
+
+    $exe = $null
+    if ($cfg.ContainsKey('PdfToTextPath') -and -not [string]::IsNullOrWhiteSpace($cfg.PdfToTextPath) -and (Test-Path -LiteralPath $cfg.PdfToTextPath)) { $exe = $cfg.PdfToTextPath }
+    else { $cmd = Get-Command pdftotext -ErrorAction SilentlyContinue; if ($cmd) { $exe = $cmd.Source } }
+    if ($exe) {
+        try {
+            $t = Read-PdfViaTool -Path $Path -ExePath $exe
+            if (-not [string]::IsNullOrWhiteSpace($t)) { Add-InputNote 'PDF read with pdftotext.'; return $t }
+            $errors.Add('pdftotext returned no text (scanned PDF?)')
+        }
+        catch { $errors.Add($_.Exception.Message) }
+    }
+
+    try {
+        $t = Read-PdfTextBuiltin -Bytes $Bytes
+        Add-InputNote 'PDF read with the built-in reader (simple extraction): check the text for missing parts, columns and tables before relying on it.'
+        return $t
+    }
+    catch { $errors.Add($_.Exception.Message) }
+
+    # Word pomuze i u PDF bez textove vrstvy (skeny: Word zkusi rozpoznat text), ale muze trvat minuty; kvalita vysledku se overuje nize
+    $useWord = ((-not $cfg.ContainsKey('PdfWordFallback')) -or [bool]$cfg.PdfWordFallback)
+    if ($useWord -and (Test-Path 'Registry::HKEY_CLASSES_ROOT\Word.Application')) {
+        try {
+            $t = Read-PdfViaWord -Path $Path
+            if (([regex]::Matches([string]$t, '\p{L}')).Count -ge 20) { Add-InputNote 'PDF converted by Microsoft Word (PDF reflow); layout and tables may differ.'; return $t }
+            $errors.Add('Word returned (almost) no text')
+        }
+        catch { $errors.Add("Word: $($_.Exception.Message)") }
+    }
+    throw "No text could be extracted from the PDF ($($errors -join ' | ')). Scanned PDFs need OCR; otherwise install pdftotext (Poppler) and set PdfToTextPath, or export the document to .docx/.txt."
+}
+
+
+
+# Modul se sklada ze souboru v Private\. Build-SingleFile.ps1 nahradi region DEV-LOADER vlozenym kodem
+# a nastavi $script:EmbeddedConfigText / $script:LocalConfigPath (samostatny soubor bez adresare Config).
+
+$script:ConfigCache = @{}
+function Assert-SecMaskConfig {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [hashtable]$Config,
+        [string]$Source
+    )
+    $spec = @(
+        @{ Key = 'OllamaEndpoint'; Type = [string] },
+        @{ Key = 'OllamaModel'; Type = [string] },
+        @{ Key = 'OllamaTimeoutSeconds'; Type = [int]; Min = 1; Max = 3600 },
+        @{ Key = 'OllamaConnectTimeoutMs'; Type = [int]; Min = 50; Max = 60000 },
+        @{ Key = 'OllamaNumCtx'; Type = [int]; Min = 256; Max = 1048576 },
+        @{ Key = 'UseLocalAIByDefault'; Type = [bool] },
+        @{ Key = 'AllowInsecureOllama'; Type = [bool] },
+        @{ Key = 'DefaultTokenFormat'; Type = [string]; OneOf = @('Bracket', 'CodeSafe') },
+        @{ Key = 'PropagateDetectedEntities'; Type = [bool] },
+        @{ Key = 'SessionTTLMinutes'; Type = [int]; Min = 1; Max = 525600 },
+        @{ Key = 'AutoPurgeExpired'; Type = [bool] },
+        @{ Key = 'ClipboardAutoClearSeconds'; Type = [int]; Min = 0; Max = 86400 },
+        @{ Key = 'PdfToTextPath'; Type = [string] },
+        @{ Key = 'PdfWordFallback'; Type = [bool] },
+        @{ Key = 'StrictRedactionByDefault'; Type = [bool] },
+        @{ Key = 'AuditLogEnabled'; Type = [bool] },
+        @{ Key = 'AuditLogDirectory'; Type = [string] },
+        @{ Key = 'RegexTimeoutMs'; Type = [int]; Min = 50; Max = 60000 },
+        @{ Key = 'MaxInputCharsForAI'; Type = [int]; Min = 500; Max = 10000000 },
+        @{ Key = 'EntropyThreshold'; Type = [double]; Min = 0; Max = 8 },
+        @{ Key = 'EntropyMinLength'; Type = [int]; Min = 8; Max = 256 }
+    )
+    $problems = [System.Collections.Generic.List[string]]::new()
+    foreach ($s in $spec) {
+        if (-not $Config.ContainsKey($s.Key)) { $problems.Add("missing key '$($s.Key)'"); continue }
+        $v = $Config[$s.Key]
+        $okType = ($v -is $s.Type) -or ($s.Type -eq [double] -and ($v -is [int] -or $v -is [decimal]))
+        if (-not $okType) { $problems.Add("'$($s.Key)' must be of type $($s.Type.Name) (got $(if ($null -eq $v) { 'null' } else { $v.GetType().Name }))"); continue }
+        if ($s.ContainsKey('Min') -and ([double]$v -lt $s.Min -or [double]$v -gt $s.Max)) { $problems.Add("'$($s.Key)' must be between $($s.Min) and $($s.Max) (got $v)") }
+        if ($s.ContainsKey('OneOf') -and $s.OneOf -notcontains $v) { $problems.Add("'$($s.Key)' must be one of: $($s.OneOf -join ', ') (got '$v')") }
+    }
+    foreach ($arrKey in @('PreservedPatterns', 'CustomSensitiveTerms', 'InternalDomainSuffixes', 'PublicDomainTlds', 'IrreversibleCategories', 'StrictRedactionCategories')) {
+        if (-not $Config.ContainsKey($arrKey)) { $problems.Add("missing key '$arrKey'") }
+    }
+    foreach ($p in @($Config.PreservedPatterns)) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        try { $null = [regex]::new([string]$p) } catch { $problems.Add("PreservedPatterns contains invalid regex '$p'") }
+    }
+    if ($problems.Count -gt 0) {
+        throw [System.ArgumentException]::new("Invalid SecMask configuration ($Source): " + ($problems -join '; '))
+    }
+}
+
+function Get-SecMaskConfig {
+    <#
+    .SYNOPSIS
+    Nacte konfiguraci modulu SecMask: default.config.psd1 prekryty Config\local.config.psd1 (nebo -CustomConfigPath), zvalidovanou a cachovanou.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$CustomConfigPath
+    )
+    $embedded = -not [string]::IsNullOrEmpty($script:EmbeddedConfigText)
+    if (-not $embedded -and -not (Test-Path -LiteralPath $script:ConfigPath)) {
+        throw [System.IO.FileNotFoundException]::new("Configuration file not found: '$script:ConfigPath'.")
+    }
+    $overlayPath = $null
+    if ($CustomConfigPath) {
+        if (-not (Test-Path -LiteralPath $CustomConfigPath)) {
+            throw [System.IO.FileNotFoundException]::new("Configuration file not found: '$CustomConfigPath'.")
+        }
+        $overlayPath = $CustomConfigPath
+    }
+    elseif ($script:LocalConfigPath -and (Test-Path -LiteralPath $script:LocalConfigPath)) {
+        $overlayPath = $script:LocalConfigPath
+    }
+
+    $defaultStamp = if ($embedded) { 'embedded' } else { (Get-Item -LiteralPath $script:ConfigPath).LastWriteTimeUtc.Ticks }
+    $signature = '{0}|{1}|{2}|{3}' -f $defaultStamp, $overlayPath, $(if ($overlayPath) { (Get-Item -LiteralPath $overlayPath).LastWriteTimeUtc.Ticks } else { 0 }), $env:LOCALAPPDATA
+    if ($script:ConfigCache.ContainsKey($signature)) {
+        return $script:ConfigCache[$signature].Clone()
+    }
+
+    # Vlozena konfigurace se cte jako "data" sekce (jen literaly, zadny spustitelny kod) - stejna omezeni jako u .psd1
+    $cfg = if ($embedded) { & ([scriptblock]::Create("data {`n$($script:EmbeddedConfigText)`n}")) } else { Import-PowerShellDataFile -Path $script:ConfigPath }
+    if ($overlayPath) {
+        $overlay = Import-PowerShellDataFile -Path $overlayPath
+        foreach ($key in $overlay.Keys) {
+            $cfg[$key] = $overlay[$key]
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cfg.VaultDirectory)) {
+        $cfg.VaultDirectory = Join-Path $env:LOCALAPPDATA 'SecMask\Vaults'
+    }
+    Assert-SecMaskConfig -Config $cfg -Source $(if ($overlayPath) { $overlayPath } elseif ($embedded) { 'embedded default' } else { $script:ConfigPath })
+
+    $script:ConfigCache.Clear()
+    $script:ConfigCache[$signature] = $cfg
+    return $cfg.Clone()
+}
+
+function Test-ClipboardHistoryEnabled {
+    [CmdletBinding()]
+    param()
+    $v = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Clipboard' -Name 'EnableClipboardHistory' -ErrorAction SilentlyContinue
+    return ($null -ne $v -and $v.EnableClipboardHistory -eq 1)
+}
+
+function New-ClipboardClearScript {
+    # Skript pro skryty proces: po pauze smaze schranku jen pokud jeji SHA256 odpovida (text se nikdy nepredava v argumentech)
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$Seconds,
+        [Parameter(Mandatory)]
+        [ValidatePattern('^[0-9A-F]{64}$')]
+        [string]$Hash
+    )
+    return @"
+Start-Sleep -Seconds $Seconds
+Add-Type -AssemblyName System.Windows.Forms
+try { `$c = Get-Clipboard -Raw } catch { exit 1 }
+if (-not [string]::IsNullOrEmpty(`$c)) {
+    `$s = [System.Security.Cryptography.SHA256]::Create()
+    `$h = [BitConverter]::ToString(`$s.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(`$c))).Replace('-', '')
+    if (`$h -eq '$Hash') { [System.Windows.Forms.Clipboard]::Clear() }
+}
+"@
+}
+
+function Start-ClipboardAutoClear {
+    <#
+    .SYNOPSIS
+    Po zadanem poctu sekund vymaze schranku, ale jen pokud se jeji obsah mezitim nezmenil (porovnava se SHA256, text se nepredava v argumentech procesu).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$Seconds
+    )
+    if ($Seconds -le 0) { return }
+    try {
+        $current = Get-Clipboard -Raw
+    }
+    catch {
+        Write-Warning "Clipboard auto-clear skipped: clipboard is not accessible ($($_.Exception.Message))."
+        return
+    }
+    if ([string]::IsNullOrEmpty($current)) { return }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($current))).Replace('-', '') }
+    finally { $sha.Dispose() }
+
+    $script = New-ClipboardClearScript -Seconds $Seconds -Hash $hash
+    # Bez -EncodedCommand (casty EDR alert): skript obsahuje jen cisty ASCII kod a SHA256 hex hash
+    $oneLine = ($script -split "\r?\n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join '; '
+    $null = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', $oneLine)
+}
+
+function Write-ClipboardHistoryNotice {
+    [CmdletBinding()]
+    param()
+    if (Test-ClipboardHistoryEnabled) {
+        Write-Warning 'Windows clipboard history (Win+V) is enabled: the original sensitive text may remain stored in it. Disable it in Settings > System > Clipboard or clear it manually.'
+    }
+}
+
+function New-MaskSession {
+    <#
+    .SYNOPSIS
+    Vytvori novou sifrovanou (DPAPI) session pro anonymizaci a deanonymizaci.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$SessionId = ("soc-" + [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss') + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))),
+        [ValidateSet('Bracket', 'CodeSafe')]
+        [string]$TokenFormat,
+        [int]$TTLMinutes,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [hashtable]$Config
+    )
+    $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
+    $vDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+    $fmt = if ($TokenFormat) { $TokenFormat } else { $cfg.DefaultTokenFormat }
+    $ttl = if ($TTLMinutes -gt 0) { $TTLMinutes } else { [int]$cfg.SessionTTLMinutes }
+
+    if ($cfg.AutoPurgeExpired) {
+        $null = Clear-ExpiredMaskVaults -VaultDirectory $vDir
+    }
+
+    Assert-ValidSessionId -SessionId $SessionId
+    $state = New-SessionMemoryState -SessionId $SessionId -TokenFormat $fmt -TTLMinutes $ttl
+    $vaultFile = Save-MaskVaultSession -SessionState $state -VaultDirectory $vDir -Passphrase $Passphrase
+
+    return [pscustomobject]@{
+        SessionId    = $state.SessionId
+        TokenFormat  = $state.TokenFormat
+        CreatedAtUtc = $state.CreatedAtUtc
+        ExpiresAtUtc = $state.ExpiresAtUtc
+        VaultPath    = $vaultFile
+    }
+}
+
+function Get-MaskSession {
+    <#
+    .SYNOPSIS
+    Vypise aktivni Vault sessions nebo detail konkretni session (bez odhaleni citlivych hodnot, pokud neni vyzadano).
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$SessionId,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [switch]$IncludeMappings
+    )
+    $cfg = Get-SecMaskConfig
+    $vDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+    if (-not (Test-Path -LiteralPath $vDir)) {
+        return @()
+    }
+
+    if ($SessionId) {
+        $state = Read-MaskVaultSession -SessionId $SessionId -VaultDirectory $vDir -Passphrase $Passphrase -AllowExpired
+        $obj = [pscustomobject]@{
+            SessionId     = $state.SessionId
+            TokenFormat   = $state.TokenFormat
+            CreatedAtUtc  = $state.CreatedAtUtc
+            ExpiresAtUtc  = $state.ExpiresAtUtc
+            MappingCount  = $state.TokenToEntry.Count
+            RedactedCount = $state.RedactedCount
+        }
+        if ($IncludeMappings) {
+            $obj | Add-Member -NotePropertyName Mappings -NotePropertyValue @($state.TokenToEntry.Values)
+        }
+        return $obj
+    }
+
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $vDir -Filter '*.vault.json' -File | Sort-Object LastWriteTime -Descending)) {
+        try {
+            $envObj = ([System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+            $list.Add([pscustomobject]@{
+                SessionId        = $envObj.SessionId
+                TokenFormat      = $envObj.TokenFormat
+                CreatedAtUtc     = $envObj.CreatedAtUtc
+                ExpiresAtUtc     = $envObj.ExpiresAtUtc
+                MappingCount     = $envObj.MappingCount
+                RedactedCount    = $envObj.RedactedCount
+                PassphraseLocked = $envObj.PassphraseLocked
+                VaultPath        = $file.FullName
+            })
+        }
+        catch {
+            Write-Verbose "Failed reading vault header '$($file.Name)': $($_.Exception.Message)"
+        }
+    }
+    return ,$list
+}
+
+function Remove-MaskSession {
+    <#
+    .SYNOPSIS
+    Bezpecne smaze session Vault z disku (s prepisem nulami).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [string]$VaultDirectory
+    )
+    $cfg = Get-SecMaskConfig
+    $vDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+    $filePath = Get-VaultFilePath -SessionId $SessionId -VaultDirectory $vDir
+    if (Test-Path -LiteralPath $filePath) {
+        if ($PSCmdlet.ShouldProcess($filePath, 'Remove encrypted vault session')) {
+            return (Remove-VaultFileSecurely -FilePath $filePath)
+        }
+    }
+    return $false
+}
+
+function Test-OllamaConnection {
+    <#
+    .SYNOPSIS
+    Overi dostupnost lokalniho Ollama serveru a vypise dostupne modely.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$Endpoint,
+        [int]$TimeoutSeconds = 5
+    )
+    $cfg = Get-SecMaskConfig
+    $ep = if ($Endpoint) { $Endpoint.TrimEnd('/') } else { $cfg.OllamaEndpoint.TrimEnd('/') }
+    $connectMs = if ($cfg.ContainsKey('OllamaConnectTimeoutMs')) { [int]$cfg.OllamaConnectTimeoutMs } else { 1500 }
+
+    try {
+        $resp = Invoke-OllamaHttpRequest -Method GET -Uri "$ep/api/tags" -TimeoutSeconds $TimeoutSeconds -ConnectTimeoutMs $connectMs
+        $models = @($resp.models | ForEach-Object { $_.name })
+        return [pscustomobject]@{
+            Reachable = $true
+            Endpoint  = $ep
+            Models    = $models
+            Error     = $null
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Reachable = $false
+            Endpoint  = $ep
+            Models    = @()
+            Error     = $_.Exception.Message
+        }
+    }
+}
+
+function Protect-SensitiveText {
+    <#
+    .SYNOPSIS
+    Anonymizuje citlive udaje v textu (log, kod, incident report) a ulozi mapovani do sifrovaneho DPAPI Vaultu.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)]
+        [AllowEmptyString()]
+        [string]$Text,
+        [string]$SessionId,
+        [ValidateSet('Bracket', 'CodeSafe')]
+        [string]$TokenFormat,
+        [switch]$UseLocalAI,
+        [switch]$StrictAI,
+        [switch]$AllowInsecureOllama,
+        [switch]$DisableEntropy,
+        [switch]$StrictRedaction,
+        [switch]$IncludePromptPrefix,
+        [string]$OllamaEndpoint,
+        [string]$OllamaModel,
+        [string[]]$CustomTerms,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [hashtable]$Config
+    )
+
+    process {
+        $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
+        $useStrict = $StrictRedaction.IsPresent -or ($cfg.ContainsKey('StrictRedactionByDefault') -and [bool]$cfg.StrictRedactionByDefault -and -not $PSBoundParameters.ContainsKey('StrictRedaction'))
+        if ($AllowInsecureOllama -or $useStrict) {
+            $cfg = $cfg.Clone()
+            if ($AllowInsecureOllama) { $cfg['AllowInsecureOllama'] = $true }
+            if ($useStrict) {
+                $mergedIrrev = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($c in @($cfg.IrreversibleCategories)) { $null = $mergedIrrev.Add([string]$c) }
+                foreach ($c in @($cfg.StrictRedactionCategories)) { $null = $mergedIrrev.Add([string]$c) }
+                $cfg['IrreversibleCategories'] = @($mergedIrrev)
+            }
+        }
+        $vDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+
+        if ($cfg.AutoPurgeExpired) {
+            $null = Clear-ExpiredMaskVaults -VaultDirectory $vDir
+        }
+
+        # Serializace zapisu do stejne session mezi procesy (GUI + CLI): bez zamku by posledni zapis prepsal mapovani druheho
+        $sessionLock = $null
+        if ($SessionId) { $sessionLock = Enter-VaultSessionLock -SessionId $SessionId -VaultDirectory $vDir }
+        try {
+        $sessionState = $null
+        if ($SessionId) {
+            $vPath = Get-VaultFilePath -SessionId $SessionId -VaultDirectory $vDir
+            if (Test-Path -LiteralPath $vPath) {
+                $sessionState = Read-MaskVaultSession -SessionId $SessionId -VaultDirectory $vDir -Passphrase $Passphrase
+            }
+            else {
+                $fmt = if ($TokenFormat) { $TokenFormat } else { $cfg.DefaultTokenFormat }
+                $sessionState = New-SessionMemoryState -SessionId $SessionId -TokenFormat $fmt -TTLMinutes ([int]$cfg.SessionTTLMinutes)
+            }
+        }
+        else {
+            # Nova session se vytvori primo v pameti a ulozi jednou na konci (vyhne se 3x PBKDF2 pri pouziti passphrase)
+            $newSid = "soc-" + [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss') + "-" + ([guid]::NewGuid().ToString('N').Substring(0, 6))
+            Assert-ValidSessionId -SessionId $newSid
+            $fmt = if ($TokenFormat) { $TokenFormat } else { $cfg.DefaultTokenFormat }
+            $sessionState = New-SessionMemoryState -SessionId $newSid -TokenFormat $fmt -TTLMinutes ([int]$cfg.SessionTTLMinutes)
+        }
+
+        # Vrstva 1: Deterministicke regexy + vlastni vyrazy
+        $allCandidates = [System.Collections.Generic.List[object]]::new()
+        $detCandidates = Find-DeterministicCandidates -Text $Text -Config $cfg -CustomTerms $CustomTerms
+        foreach ($c in $detCandidates) { $allCandidates.Add($c) }
+
+        # Vrstva 2: Shannonova entropie
+        if (-not $DisableEntropy) {
+            $entCandidates = Find-HighEntropyCandidates `
+                -Text $Text `
+                -Threshold ([double]$cfg.EntropyThreshold) `
+                -MinLength ([int]$cfg.EntropyMinLength) `
+                -RegexTimeoutMs ([int]$cfg.RegexTimeoutMs)
+            foreach ($c in $entCandidates) { $allCandidates.Add($c) }
+        }
+
+        $stageASpans = Resolve-NonOverlappingSpans -Candidates @($allCandidates) -Config $cfg
+        $stageAResult = Invoke-SpanReplacement -Text $Text -Spans $stageASpans -SessionState $sessionState -Config $cfg
+
+        $currentText = $stageAResult.MaskedText
+        $allEvents = [System.Collections.Generic.List[object]]::new()
+        foreach ($ev in $stageAResult.Events) { $allEvents.Add($ev) }
+
+        # Propagace jiz odhalenych entit (napr. jmeno nebo projekt bez stitku v dalsich odstavcich)
+        $propagate = (-not $cfg.ContainsKey('PropagateDetectedEntities')) -or [bool]$cfg.PropagateDetectedEntities
+        if ($propagate -and -not [string]::IsNullOrWhiteSpace($currentText) -and $sessionState.TokenToEntry.Count -gt 0) {
+            $propCandidates = Find-PropagatedEntityCandidates -Text $currentText -SessionState $sessionState -Config $cfg
+            $propSpans = Resolve-NonOverlappingSpans -Candidates @($propCandidates) -Config $cfg
+            if ($propSpans.Count -gt 0) {
+                $propResult = Invoke-SpanReplacement -Text $currentText -Spans $propSpans -SessionState $sessionState -Config $cfg
+                $currentText = $propResult.MaskedText
+                foreach ($ev in $propResult.Events) { $allEvents.Add($ev) }
+            }
+        }
+
+        $aiUsed = $false
+        $aiError = $null
+
+        # Vrstva 3: Volitelna lokalni Ollama NER (extraktor entit na jiz pred-maskovanem textu)
+        $runAI = $UseLocalAI.IsPresent -or ([bool]$cfg.UseLocalAIByDefault -and -not $PSBoundParameters.ContainsKey('UseLocalAI'))
+        if ($runAI -and -not [string]::IsNullOrWhiteSpace($currentText)) {
+            try {
+                $aiCandidates = Get-OllamaNerCandidates `
+                    -Text $currentText `
+                    -Config $cfg `
+                    -ModelOverride $OllamaModel `
+                    -EndpointOverride $OllamaEndpoint
+
+                $aiSpans = Resolve-NonOverlappingSpans -Candidates @($aiCandidates) -Config $cfg
+                if ($aiSpans.Count -gt 0) {
+                    $stageBResult = Invoke-SpanReplacement -Text $currentText -Spans $aiSpans -SessionState $sessionState -Config $cfg
+                    $currentText = $stageBResult.MaskedText
+                    foreach ($ev in $stageBResult.Events) { $allEvents.Add($ev) }
+
+                    if ($propagate) {
+                        $prop2Candidates = Find-PropagatedEntityCandidates -Text $currentText -SessionState $sessionState -Config $cfg
+                        $prop2Spans = Resolve-NonOverlappingSpans -Candidates @($prop2Candidates) -Config $cfg
+                        if ($prop2Spans.Count -gt 0) {
+                            $prop2Result = Invoke-SpanReplacement -Text $currentText -Spans $prop2Spans -SessionState $sessionState -Config $cfg
+                            $currentText = $prop2Result.MaskedText
+                            foreach ($ev in $prop2Result.Events) { $allEvents.Add($ev) }
+                        }
+                    }
+                }
+                $aiUsed = $true
+            }
+            catch {
+                $aiError = $_.Exception.Message
+                if ($StrictAI) {
+                    throw [System.InvalidOperationException]::new("StrictAI enabled and Ollama extraction failed: $aiError", $_.Exception)
+                }
+                Write-Warning "Ollama NER unavailable ($aiError). Proceeding with deterministic + entropy layers only."
+            }
+        }
+
+        $savedVaultPath = Save-MaskVaultSession -SessionState $sessionState -VaultDirectory $vDir -Passphrase $Passphrase
+
+        $catSummary = @{}
+        foreach ($ev in $allEvents) {
+            $cName = [string]$ev.Category
+            if ($catSummary.ContainsKey($cName)) { $catSummary[$cName]++ } else { $catSummary[$cName] = 1 }
+        }
+        Write-MaskAuditLog -Action 'Anonymize' -SessionId $sessionState.SessionId -Config $cfg -TokenFormat $sessionState.TokenFormat `
+            -ReplacedCount $allEvents.Count -UniqueTokens $sessionState.TokenToEntry.Count -RedactedCount $sessionState.RedactedCount `
+            -LocalAIUsed $aiUsed -StrictRedaction $useStrict -CategoriesSummary $catSummary
+
+        $finalOutput = $currentText
+        if ($IncludePromptPrefix) {
+            $prefix = if ($sessionState.TokenFormat -eq 'CodeSafe') {
+                "[INSTRUCTION: Keep all ANON_*_NNN and REDACTED_* placeholders verbatim and unchanged (do not rename, alter casing, or reformat them) in your response.]`n`n"
+            }
+            else {
+                "[INSTRUCTION: Keep all [[ANON:TYPE:NNN]] and [[REDACTED:...]] placeholders verbatim and unchanged (do not translate, alter casing, or reformat them) in your response.]`n`n"
+            }
+            $finalOutput = $prefix + $currentText
+        }
+
+        return [pscustomobject]@{
+            SessionId     = $sessionState.SessionId
+            TokenFormat   = $sessionState.TokenFormat
+            MaskedText    = $finalOutput
+            ReplacedCount = $allEvents.Count
+            UniqueTokens  = $sessionState.TokenToEntry.Count
+            RedactedCount = $sessionState.RedactedCount
+            LocalAIUsed   = $aiUsed
+            LocalAIError  = $aiError
+            VaultPath     = $savedVaultPath
+            Events        = @($allEvents)
+        }
+        }
+        finally {
+            Exit-VaultSessionLock -Lock $sessionLock
+        }
+    }
+}
+
+function Unprotect-SensitiveText {
+    <#
+    .SYNOPSIS
+    Vrati anonymizovane tokeny v odpovedi AI zpet na puvodni hodnoty ze sifrovaneho Vaultu.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ValueFromPipeline)]
+        [AllowEmptyString()]
+        [string]$Text,
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [hashtable]$Config
+    )
+
+    process {
+        $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
+        $vDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+
+        $sessionState = Read-MaskVaultSession -SessionId $SessionId -VaultDirectory $vDir -Passphrase $Passphrase
+        $res = Invoke-TextUnmask -Text $Text -SessionState $sessionState -RegexTimeoutMs ([int]$cfg.RegexTimeoutMs)
+
+        if ($res.CaseMismatches.Count -gt 0) {
+            Write-Warning ("External AI altered token formatting/casing for: " + ($res.CaseMismatches -join ', ') + " (restored via fallback).")
+        }
+        if ($res.UnresolvedTokens.Count -gt 0) {
+            Write-Warning ("Unresolved tokens not found in session '$SessionId': " + ($res.UnresolvedTokens -join ', '))
+        }
+
+        Write-MaskAuditLog -Action 'Deanonymize' -SessionId $SessionId -Config $cfg -TokenFormat $sessionState.TokenFormat -ReplacedCount $res.ReplacedCount
+
+        return [pscustomobject]@{
+            SessionId        = $SessionId
+            RestoredText     = $res.RestoredText
+            ReplacedCount    = $res.ReplacedCount
+            UnresolvedTokens = $res.UnresolvedTokens
+            CaseMismatches   = $res.CaseMismatches
+        }
+    }
+}
+
+function Invoke-MaskClipboard {
+    <#
+    .SYNOPSIS
+    Nacte text ze schranky, anonymizuje ho a vysledek ulozi zpet do schranky.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$SessionId,
+        [ValidateSet('Bracket', 'CodeSafe')]
+        [string]$TokenFormat,
+        [switch]$UseLocalAI,
+        [switch]$StrictAI,
+        [switch]$AllowInsecureOllama,
+        [switch]$DisableEntropy,
+        [switch]$StrictRedaction,
+        [switch]$IncludePromptPrefix,
+        [string]$OllamaEndpoint,
+        [string]$OllamaModel,
+        [string[]]$CustomTerms,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [hashtable]$Config,
+        [int]$ClearClipboardAfterSeconds = -1
+    )
+    $clip = Get-Clipboard -Raw
+    if ([string]::IsNullOrEmpty($clip)) {
+        throw "Clipboard is empty."
+    }
+    $maskParams = @{
+        Text                = $clip
+        UseLocalAI          = $UseLocalAI
+        StrictAI            = $StrictAI
+        AllowInsecureOllama = $AllowInsecureOllama
+        DisableEntropy      = $DisableEntropy
+        StrictRedaction     = $StrictRedaction
+        IncludePromptPrefix = $IncludePromptPrefix
+    }
+    if ($SessionId) { $maskParams['SessionId'] = $SessionId }
+    if ($TokenFormat) { $maskParams['TokenFormat'] = $TokenFormat }
+    if ($OllamaEndpoint) { $maskParams['OllamaEndpoint'] = $OllamaEndpoint }
+    if ($OllamaModel) { $maskParams['OllamaModel'] = $OllamaModel }
+    if ($CustomTerms) { $maskParams['CustomTerms'] = $CustomTerms }
+    if (Test-HasPassphrase -Passphrase $Passphrase) { $maskParams['Passphrase'] = $Passphrase }
+    if ($VaultDirectory) { $maskParams['VaultDirectory'] = $VaultDirectory }
+    if ($Config) { $maskParams['Config'] = $Config }
+
+    $res = Protect-SensitiveText @maskParams
+
+    Set-Clipboard -Value $res.MaskedText
+    Write-ClipboardHistoryNotice
+    $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
+    $clearSec = if ($ClearClipboardAfterSeconds -ge 0) { $ClearClipboardAfterSeconds } else { [int]$cfg.ClipboardAutoClearSeconds }
+    Start-ClipboardAutoClear -Seconds $clearSec
+    return $res
+}
+
+function Invoke-UnmaskClipboard {
+    <#
+    .SYNOPSIS
+    Nacte odpoved AI ze schranky, deanonymizuje ji podle SessionId a vlozi zpet do schranky.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$SessionId,
+        [AllowNull()]
+        $Passphrase,
+        [string]$VaultDirectory,
+        [hashtable]$Config,
+        [int]$ClearClipboardAfterSeconds = -1
+    )
+    $clip = Get-Clipboard -Raw
+    if ([string]::IsNullOrEmpty($clip)) {
+        throw "Clipboard is empty."
+    }
+    $uParams = @{
+        Text      = $clip
+        SessionId = $SessionId
+    }
+    if (Test-HasPassphrase -Passphrase $Passphrase) { $uParams['Passphrase'] = $Passphrase }
+    if ($VaultDirectory) { $uParams['VaultDirectory'] = $VaultDirectory }
+    if ($Config) { $uParams['Config'] = $Config }
+
+    $res = Unprotect-SensitiveText @uParams
+    Set-Clipboard -Value $res.RestoredText
+    Write-ClipboardHistoryNotice
+    $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
+    $clearSec = if ($ClearClipboardAfterSeconds -ge 0) { $ClearClipboardAfterSeconds } else { [int]$cfg.ClipboardAutoClearSeconds }
+    Start-ClipboardAutoClear -Seconds $clearSec
+    return $res
+}
+
+function ConvertFrom-DocxXmlEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $ZipEntry,
+        [Parameter(Mandatory)]
+        [string]$ParagraphXPath
+    )
+    $docXml = Read-ZipEntryXml -Entry $ZipEntry
+    $ns = New-Object System.Xml.XmlNamespaceManager($docXml.NameTable)
+    $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
+    $paragraphs = $docXml.SelectNodes($ParagraphXPath, $ns)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $paragraphs) {
+        $nodes = $p.SelectNodes('.//w:t | .//w:tab | .//w:br', $ns)
+        $sb = [System.Text.StringBuilder]::new()
+        foreach ($n in $nodes) {
+            switch ($n.LocalName) {
+                't' { $null = $sb.Append($n.InnerText) }
+                'tab' { $null = $sb.Append("`t") }
+                'br' { $null = $sb.Append([Environment]::NewLine) }
+            }
+        }
+        $lineText = $sb.ToString()
+        if (-not [string]::IsNullOrEmpty($lineText)) {
+            $lines.Add($lineText)
+        }
+        elseif ($ParagraphXPath -like '*w:body*') {
+            $lines.Add('')
+        }
+    }
+    return $lines
+}
+
+function Read-DocxText {
+    param($Zip)
+    $docEntry = $Zip.GetEntry('word/document.xml')
+    if ($null -eq $docEntry) {
+        throw "Invalid .docx archive: missing word/document.xml."
+    }
+
+    $allLines = [System.Collections.Generic.List[string]]::new()
+
+    $headerEntries = @($Zip.Entries | Where-Object { $_.FullName -match '^word/header\d*\.xml$' } | Sort-Object FullName)
+    foreach ($he in $headerEntries) {
+        foreach ($l in (ConvertFrom-DocxXmlEntry -ZipEntry $he -ParagraphXPath '//w:hdr//w:p[not(ancestor::w:p)]')) {
+            $allLines.Add($l)
+        }
+    }
+
+    foreach ($l in (ConvertFrom-DocxXmlEntry -ZipEntry $docEntry -ParagraphXPath '//w:body//w:p[not(ancestor::w:p)]')) {
+        $allLines.Add($l)
+    }
+
+    $footerEntries = @($Zip.Entries | Where-Object { $_.FullName -match '^word/footer\d*\.xml$' } | Sort-Object FullName)
+    foreach ($fe in $footerEntries) {
+        foreach ($l in (ConvertFrom-DocxXmlEntry -ZipEntry $fe -ParagraphXPath '//w:ftr//w:p[not(ancestor::w:p)]')) {
+            $allLines.Add($l)
+        }
+    }
+
+    return ($allLines -join [Environment]::NewLine)
+}
+
+function Read-MaskInputFile {
+    <#
+    .SYNOPSIS
+    Precte soubor a vrati z nej cisty text pro anonymizaci. Dokumenty (.docx/.docm, .xlsx/.xlsm, .pptx/.pptm, .pdf, .eml, .msg, .html, .rtf) se pouze ctou
+    (nic se nespousti ani nemeni); vse ostatni (logy, JSON, zdrojove kody...) se cte jako text (UTF-8, BOM, jinak Windows-1250).
+    Poznamka ke zpusobu cteni (napr. pouzita PDF ctecka) vrati Get-MaskInputNote.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw [System.IO.FileNotFoundException]::new("Input file not found: '$Path'.")
+    }
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    $size = (Get-Item -LiteralPath $resolved).Length
+    if ($size -gt $script:MaxInputBytes) {
+        throw "Input file is larger than the safety limit ($([int]($script:MaxInputBytes / 1MB)) MB)."
+    }
+    $script:LastInputNote = $null
+    $ext = [System.IO.Path]::GetExtension($resolved).ToLowerInvariant()
+
+    $zipKinds = @{ '.docx' = 'docx'; '.docm' = 'docx'; '.xlsx' = 'xlsx'; '.xlsm' = 'xlsx'; '.pptx' = 'pptx'; '.pptm' = 'pptx' }
+    if ($zipKinds.ContainsKey($ext)) {
+        $kind = $zipKinds[$ext]
+        $script:ZipTotalExpandedBytes = 0L
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($resolved)
+        try {
+            $text = switch ($kind) {
+                'docx' { Read-DocxText -Zip $zip }
+                'xlsx' { Read-XlsxText -Zip $zip }
+                'pptx' { Read-PptxText -Zip $zip }
+            }
+        }
+        finally { $zip.Dispose() }
+    }
+    elseif ($ext -in '.doc', '.xls', '.ppt') {
+        throw "The legacy binary Office format '$ext' is not supported. Save the document as .docx/.xlsx/.pptx (or export to text) and open that."
+    }
+    else {
+        $bytes = [System.IO.File]::ReadAllBytes($resolved)
+        if ($null -eq $bytes -or $bytes.Length -eq 0) {
+            if ($ext -in '.pdf', '.eml', '.msg', '.html', '.htm', '.rtf') { throw "No text could be extracted from '$([System.IO.Path]::GetFileName($resolved))' (the file is empty)." }
+            return ''
+        }
+        $text = switch ($ext) {
+            '.pdf' { Read-PdfText -Path $resolved -Bytes $bytes }
+            '.eml' { Read-EmlText -Bytes $bytes }
+            '.msg' { Read-MsgText -Bytes $bytes }
+            { $_ -in '.html', '.htm' } { ConvertFrom-HtmlToText -Html (ConvertFrom-TextBytes -Bytes $bytes) }
+            '.rtf' { ConvertFrom-RtfToText -Rtf (ConvertFrom-TextBytes -Bytes $bytes) }
+            default { ConvertFrom-TextBytes -Bytes $bytes }
+        }
+        if ($ext -notin '.pdf', '.eml', '.msg', '.html', '.htm', '.rtf') { return $text }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        throw "No text could be extracted from '$([System.IO.Path]::GetFileName($resolved))' (empty document, or it contains only images/scans)."
+    }
+    return $text
+}
+
+
+Export-ModuleMember -Function 'Get-SecMaskConfig', 'New-MaskSession', 'Get-MaskSession', 'Remove-MaskSession', 'Protect-SensitiveText', 'Unprotect-SensitiveText', 'Test-OllamaConnection', 'Invoke-MaskClipboard', 'Invoke-UnmaskClipboard', 'Start-ClipboardAutoClear', 'Test-ClipboardHistoryEnabled', 'Read-MaskInputFile', 'Get-MaskInputNote'
+'@
+$script:XamlText = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Anonymization &amp; De-anonymization"
+        Height="860" Width="1360" MinHeight="680" MinWidth="1020"
+        WindowStartupLocation="CenterScreen"
+        Background="#0B1120" Foreground="#E2E8F0"
+        FontFamily="Segoe UI">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="BgBase" Color="#0B1120"/>
+        <SolidColorBrush x:Key="BgPanel" Color="#111827"/>
+        <SolidColorBrush x:Key="BgCard" Color="#1E293B"/>
+        <SolidColorBrush x:Key="BgInput" Color="#0F172A"/>
+        <SolidColorBrush x:Key="BorderSubtle" Color="#334155"/>
+        <SolidColorBrush x:Key="TextPrimary" Color="#F1F5F9"/>
+        <SolidColorBrush x:Key="TextMuted" Color="#94A3B8"/>
+        <SolidColorBrush x:Key="AccentCyan" Color="#0EA5E9"/>
+        <SolidColorBrush x:Key="AccentEmerald" Color="#10B981"/>
+        <SolidColorBrush x:Key="AccentAmber" Color="#F59E0B"/>
+        <SolidColorBrush x:Key="AccentRed" Color="#EF4444"/>
+
+        <Style TargetType="Button" x:Key="BaseBtn">
+            <Setter Property="Background" Value="#1E293B"/>
+            <Setter Property="Foreground" Value="#F1F5F9"/>
+            <Setter Property="BorderBrush" Value="#334155"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="border" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="border" Property="Background" Value="#334155"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="border" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Button" x:Key="PrimaryCyanBtn" BasedOn="{StaticResource BaseBtn}">
+            <Setter Property="Background" Value="#0284C7"/>
+            <Setter Property="BorderBrush" Value="#38BDF8"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#0EA5E9"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style TargetType="Button" x:Key="PrimaryEmeraldBtn" BasedOn="{StaticResource BaseBtn}">
+            <Setter Property="Background" Value="#059669"/>
+            <Setter Property="BorderBrush" Value="#34D399"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#10B981"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style TargetType="Button" x:Key="DangerBtn" BasedOn="{StaticResource BaseBtn}">
+            <Setter Property="Background" Value="#7F1D1D"/>
+            <Setter Property="BorderBrush" Value="#EF4444"/>
+            <Setter Property="Foreground" Value="#FEE2E2"/>
+        </Style>
+
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#E2E8F0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Margin" Value="0,0,14,0"/>
+        </Style>
+
+        <Style TargetType="TextBox" x:Key="CodeEditor">
+            <Setter Property="Background" Value="#0F172A"/>
+            <Setter Property="Foreground" Value="#E2E8F0"/>
+            <Setter Property="CaretBrush" Value="#38BDF8"/>
+            <Setter Property="BorderBrush" Value="#334155"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontFamily" Value="Consolas, Courier New"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="AcceptsReturn" Value="True"/>
+            <Setter Property="AcceptsTab" Value="True"/>
+            <Setter Property="TextWrapping" Value="NoWrap"/>
+            <Setter Property="HorizontalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="Padding" Value="10"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="210"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Row 0: Header -->
+        <Border Grid.Row="0" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="#0C4A6E" BorderBrush="#38BDF8" BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,0,12,0">
+                        <TextBlock Text="SECMASK" FontWeight="Bold" FontSize="13" Foreground="#38BDF8"/>
+                    </Border>
+                    <StackPanel>
+                        <TextBlock Text="Anonymization &amp; De-anonymization" FontSize="16" FontWeight="Bold" Foreground="#F8FAFC"/>
+                        <TextBlock Text="Hybridni 3-vrstva ochrana: Deterministicke detektory + Entropie + Ollama NER | DPAPI sifrovany Vault"
+                                   FontSize="11.5" Foreground="{StaticResource TextMuted}"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="OllamaStatusBadge" Background="#1E293B" BorderBrush="#475569" BorderThickness="1"
+                            CornerRadius="12" Padding="10,4" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="OllamaStatusDot" Width="8" Height="8" Fill="#94A3B8" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="OllamaStatusText" Text="Ollama: Neovereno" FontSize="11.5" Foreground="#E2E8F0"/>
+                        </StackPanel>
+                    </Border>
+                    <TextBox x:Name="TxtOllamaEndpoint" Width="195" Height="28" Margin="0,0,6,0"
+                             Background="#0F172A" Foreground="#E2E8F0" BorderBrush="#334155" VerticalContentAlignment="Center" Padding="6,2"
+                             ToolTip="URL adresa Ollama serveru (napr. http://localhost:11434)"/>
+                    <ComboBox x:Name="CmbOllamaModel" Width="155" Height="28" Margin="0,0,8,0"
+                              VerticalContentAlignment="Center"
+                              ToolTip="Vyber modelu na Ollama serveru"/>
+                    <Button x:Name="BtnTestOllama" Content="Test Ollama" Style="{StaticResource BaseBtn}" Height="28" Padding="10,3"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Row 1: Session & Policy Bar -->
+        <Border Grid.Row="1" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <WrapPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8" VerticalAlignment="Center">
+                    <TextBlock Text="Session:" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="0,0,6,0"/>
+                    <ComboBox x:Name="CmbSession" Width="250" Height="28" Margin="0,0,6,0" VerticalContentAlignment="Center"/>
+                    <Button x:Name="BtnNewSession" Content="+ Nova" Style="{StaticResource BaseBtn}" Height="28" Margin="0,0,6,0" Padding="10,3"/>
+                    <Button x:Name="BtnRefreshSessions" Content="Obnovit" Style="{StaticResource BaseBtn}" Height="28" Margin="0,0,6,0" Padding="10,3"/>
+                    <Button x:Name="BtnPurgeSession" Content="Smazat Vault" Style="{StaticResource DangerBtn}" Height="28" Margin="0,0,18,0" Padding="10,3"/>
+
+                    <TextBlock Text="Format tokenu:" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="0,0,6,0"/>
+                    <ComboBox x:Name="CmbTokenFormat" Width="165" Height="28" Margin="0,0,18,0" VerticalContentAlignment="Center">
+                        <ComboBoxItem Content="Bracket" Tag="Bracket" IsSelected="True"/>
+                        <ComboBoxItem Content="CodeSafe" Tag="CodeSafe"/>
+                    </ComboBox>
+
+                    <TextBlock Text="Vault heslo (volitelne):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="0,0,6,0"/>
+                    <PasswordBox x:Name="TxtPassphrase" Width="150" Height="28" Background="#0F172A" Foreground="#F1F5F9"
+                                 BorderBrush="#334155" VerticalContentAlignment="Center" Padding="6,2"
+                                 ToolTip="Volitelna passphrase pro dodatecne sifrovani DPAPI Vaultu"/>
+                </WrapPanel>
+
+                <WrapPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <CheckBox x:Name="ChkUseLocalAI" Content="Pouzit lokalni AI (Ollama NER)"/>
+                    <CheckBox x:Name="ChkAllowInsecureOllama" Content="Povolit HTTP Ollama" ToolTip="Povoli odeslani na ne-loopback HTTP endpoint bez TLS"/>
+                    <CheckBox x:Name="ChkEntropy" Content="Detekce entropie (neoznacena hesla)" IsChecked="True"/>
+                    <CheckBox x:Name="ChkStrictRedaction" Content="Prisna redakce (nevratna)" ToolTip="Tajemstvi a PII se nevratne rediguji misto ukladani do Vaultu"/>
+                    <CheckBox x:Name="ChkPromptPrefix" Content="Vlozit instrukci pro externi AI" IsChecked="True"/>
+                    <CheckBox x:Name="ChkWordWrap" Content="Zalamovat radky"/>
+                    <TextBlock Text="Vlastni citlive vyrazy (carkou):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" FontWeight="SemiBold" Margin="10,0,6,0"/>
+                    <TextBox x:Name="TxtCustomTerms" Width="260" Height="26" Background="#0F172A" Foreground="#F1F5F9"
+                             BorderBrush="#334155" VerticalContentAlignment="Center" Padding="6,2"
+                             ToolTip="Slova, jmena nebo projekty oddelene carkou, ktere se maji vzdy skryt i bez Ollama (napr. hack3r.cz, ProjektX)"/>
+                </WrapPanel>
+            </Grid>
+        </Border>
+
+        <!-- Row 2: Dual-Pane Workbench -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="320"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*" MinWidth="320"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Pane: Input -->
+            <Border Grid.Column="0" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="8" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="VSTUP (SIEM log / Kod / Text z Wordu ci e-mailu / Odpoved AI)" FontWeight="Bold" FontSize="12.5" Foreground="#38BDF8"/>
+                            <TextBlock Text="Tip: Pretahnete sem soubor (.log, .ps1, .txt, .docx...) nebo vlozte ze schranky" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BtnPasteInput" Content="Vlozit schranku" Style="{StaticResource BaseBtn}" Margin="0,0,6,0"/>
+                            <Button x:Name="BtnOpenFile" Content="Otevrit soubor..." Style="{StaticResource BaseBtn}" Margin="0,0,6,0"/>
+                            <Button x:Name="BtnClearInput" Content="Vymazat" Style="{StaticResource BaseBtn}"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBox x:Name="TxtInput" Grid.Row="1" Style="{StaticResource CodeEditor}" AllowDrop="True"/>
+
+                    <TextBlock x:Name="LblInputStats" Grid.Row="2" Text="0 znaku | 0 radku" FontSize="11"
+                               Foreground="{StaticResource TextMuted}" Margin="2,6,0,0"/>
+                </Grid>
+            </Border>
+
+            <!-- Center Action Rail -->
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0">
+                <Button x:Name="BtnAnonymize" Style="{StaticResource PrimaryCyanBtn}" Width="168" Height="44" Margin="0,0,0,10"
+                        ToolTip="Anonymizovat levy vstup do praveho vystupu (Ctrl+Enter)">
+                    <StackPanel>
+                        <TextBlock Text="ANONYMIZOVAT &gt;" FontWeight="Bold" FontSize="13" HorizontalAlignment="Center"/>
+                        <TextBlock Text="Vstup -&gt; Bezpecny vystup" FontSize="10" Opacity="0.85" HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnDeanonymize" Style="{StaticResource PrimaryEmeraldBtn}" Width="168" Height="44" Margin="0,0,0,14"
+                        ToolTip="Vratit puvodni hodnoty ze zvolene session (Ctrl+Shift+Enter)">
+                    <StackPanel>
+                        <TextBlock Text="DEANONYMIZOVAT &gt;" FontWeight="Bold" FontSize="13" HorizontalAlignment="Center"/>
+                        <TextBlock Text="Odpoved AI -&gt; Original" FontSize="10" Opacity="0.85" HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnClipMask" Content="Schranka: Anonymizovat" Style="{StaticResource BaseBtn}"
+                        Width="168" Height="32" Margin="0,0,0,8" FontSize="11"
+                        ToolTip="Vlozi text ze schranky, anonymizuje ho a vysledek rovnou zkopiruje do schranky"/>
+
+                <Button x:Name="BtnClipUnmask" Content="Schranka: Deanonymizovat" Style="{StaticResource BaseBtn}"
+                        Width="168" Height="32" Margin="0,0,0,8" FontSize="11"
+                        ToolTip="Vlozi odpoved AI ze schranky do vstupu, deanonymizuje a vysledek zkopiruje do schranky"/>
+
+                <Button x:Name="BtnMoveOutputToInput" Content="&lt;- Vystup jako vstup" Style="{StaticResource BaseBtn}"
+                        Width="168" Height="30" FontSize="11"
+                        ToolTip="Presune pravy vystup do leveho vstupu (napr. pro test deanonymizace)"/>
+            </StackPanel>
+
+            <!-- Right Pane: Output -->
+            <Border Grid.Column="2" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                    BorderThickness="1" CornerRadius="8" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="VYSTUP (Bezpecny text pro AI / Obnoveny text)" FontWeight="Bold" FontSize="12.5" Foreground="#10B981"/>
+                            <TextBlock x:Name="LblOutputSub" Text="Pripraveno" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BtnCopyOutput" Content="Kopirovat schranku" Style="{StaticResource PrimaryEmeraldBtn}" Margin="0,0,6,0"/>
+                            <Button x:Name="BtnSaveFile" Content="Ulozit soubor..." Style="{StaticResource BaseBtn}"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBox x:Name="TxtOutput" Grid.Row="1" Style="{StaticResource CodeEditor}" IsReadOnly="True"/>
+
+                    <TextBlock x:Name="LblOutputStats" Grid.Row="2" Text="0 znaku | 0 radku" FontSize="11"
+                               Foreground="{StaticResource TextMuted}" Margin="2,6,0,0"/>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Row 3: Splitter -->
+        <GridSplitter Grid.Row="3" Height="6" HorizontalAlignment="Stretch" Background="Transparent" Cursor="SizeNS"/>
+
+        <!-- Row 4: Audit & Vault Inspector -->
+        <Border Grid.Row="4" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="8" Padding="8">
+            <TabControl Background="Transparent" BorderThickness="0">
+                <TabItem Header="Audit posledni operace">
+                    <DataGrid x:Name="GridAudit" AutoGenerateColumns="False" IsReadOnly="True"
+                              Background="#0F172A" Foreground="#E2E8F0" RowBackground="#0F172A" AlternatingRowBackground="#1E293B"
+                              GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#334155"
+                              HeadersVisibility="Column" BorderThickness="0" Margin="0,6,0,0">
+                        <DataGrid.ColumnHeaderStyle>
+                            <Style TargetType="DataGridColumnHeader">
+                                <Setter Property="Background" Value="#1E293B"/>
+                                <Setter Property="Foreground" Value="#94A3B8"/>
+                                <Setter Property="Padding" Value="8,5"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Style>
+                        </DataGrid.ColumnHeaderStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Token" Binding="{Binding Token}" Width="210"/>
+                            <DataGridTextColumn Header="Kategorie" Binding="{Binding Category}" Width="140"/>
+                            <DataGridTextColumn Header="Detektor / Zdroj" Binding="{Binding Source}" Width="220"/>
+                            <DataGridTextColumn Header="Delka (znaku)" Binding="{Binding Length}" Width="110"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </TabItem>
+
+                <TabItem Header="Vault mapovani (Session)">
+                    <Grid Margin="0,6,0,0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <CheckBox x:Name="ChkRevealVault" Content="Zobrazit puvodni citlive hodnoty (pozor na shoulder-surfing!)"/>
+                            <TextBlock x:Name="LblVaultInfo" Text="" Foreground="{StaticResource TextMuted}" VerticalAlignment="Center" FontSize="11.5"/>
+                        </StackPanel>
+                        <DataGrid x:Name="GridVault" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
+                                  Background="#0F172A" Foreground="#E2E8F0" RowBackground="#0F172A" AlternatingRowBackground="#1E293B"
+                                  GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#334155"
+                                  HeadersVisibility="Column" BorderThickness="0">
+                            <DataGrid.ColumnHeaderStyle>
+                                <Style TargetType="DataGridColumnHeader">
+                                    <Setter Property="Background" Value="#1E293B"/>
+                                    <Setter Property="Foreground" Value="#94A3B8"/>
+                                    <Setter Property="Padding" Value="8,5"/>
+                                    <Setter Property="FontWeight" Value="SemiBold"/>
+                                </Style>
+                            </DataGrid.ColumnHeaderStyle>
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Token" Binding="{Binding Token}" Width="210"/>
+                                <DataGridTextColumn Header="Kategorie" Binding="{Binding Category}" Width="140"/>
+                                <DataGridTextColumn Header="Zdroj" Binding="{Binding Source}" Width="180"/>
+                                <DataGridTextColumn Header="Puvodni hodnota" Binding="{Binding DisplayOriginal}" Width="*"/>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Grid>
+                </TabItem>
+            </TabControl>
+        </Border>
+
+        <!-- Row 5: Status Bar -->
+        <Border Grid.Row="5" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,8,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="LblStatus" Text="Pripraveno." FontSize="12" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                <ProgressBar x:Name="BusyProgress" Grid.Column="1" Width="140" Height="10" IsIndeterminate="True" Visibility="Collapsed"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
+'@
+$script:GuiSourceText = @'
+<#
+.SYNOPSIS
+    Graficke rozhrani (WPF) pro aplikaci Anonymization & De-anonymization (SecMask).
+    Podporuje Drag & Drop souboru, praci se schrankou, asynchronni volani Ollamy a nahled DPAPI Vaultu.
+#>
+
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+
+$cfg = Get-SecMaskConfig
+$activeVaultDir = if ($VaultDirectory) { $VaultDirectory } else { $cfg.VaultDirectory }
+
+[xml]$xaml = $script:XamlText
+$reader = New-Object System.Xml.XmlNodeReader $xaml
+$window = [Windows.Markup.XamlReader]::Load($reader)
+
+$ctrl = @{}
+foreach ($name in @(
+    'OllamaStatusBadge', 'OllamaStatusDot', 'OllamaStatusText', 'TxtOllamaEndpoint', 'CmbOllamaModel', 'BtnTestOllama',
+    'CmbSession', 'BtnNewSession', 'BtnRefreshSessions', 'BtnPurgeSession', 'CmbTokenFormat', 'TxtPassphrase',
+    'ChkUseLocalAI', 'ChkAllowInsecureOllama', 'ChkEntropy', 'ChkStrictRedaction', 'ChkPromptPrefix', 'ChkWordWrap', 'TxtCustomTerms',
+    'BtnPasteInput', 'BtnOpenFile', 'BtnClearInput', 'TxtInput', 'LblInputStats',
+    'BtnAnonymize', 'BtnDeanonymize', 'BtnClipMask', 'BtnClipUnmask', 'BtnMoveOutputToInput',
+    'BtnCopyOutput', 'BtnSaveFile', 'TxtOutput', 'LblOutputSub', 'LblOutputStats',
+    'GridAudit', 'GridVault', 'ChkRevealVault', 'LblVaultInfo', 'LblStatus', 'BusyProgress'
+)) {
+    $found = $window.FindName($name)
+    if ($null -eq $found) {
+        throw "UI element '$name' not found in MainWindow.xaml."
+    }
+    $ctrl[$name] = $found
+}
+
+# Sdilena aplikacni tabulka ve script scope zajisti stabilni dostupnost pro vsechny WPF udalosti a asynchronni timery
+$script:App = @{
+    Window       = $window
+    Controls     = $ctrl
+    Config       = $cfg
+    ModuleFile   = $script:ModulePathText
+    ModuleSource = $script:ModuleSourceText
+    ModuleArgs   = $script:ModuleArgs
+    VaultDir     = $activeVaultDir
+    LastAutoCopy = $false
+    Stopwatch    = $null
+}
+
+$ctrl.TxtOllamaEndpoint.Text = $cfg.OllamaEndpoint
+$ctrl.CmbOllamaModel.Items.Add($cfg.OllamaModel) | Out-Null
+$ctrl.CmbOllamaModel.SelectedIndex = 0
+$ctrl.ChkStrictRedaction.IsChecked = [bool]$cfg.StrictRedactionByDefault
+$ctrl.ChkAllowInsecureOllama.IsChecked = [bool]$cfg.AllowInsecureOllama
+
+$script:App.SetStatus = {
+    param([string]$Message, [string]$ColorHex = '#CBD5E1')
+    $script:App.Controls.LblStatus.Text = $Message
+    $brush = ([System.Windows.Media.BrushConverter]::new()).ConvertFromString($ColorHex)
+    $script:App.Controls.LblStatus.Foreground = $brush
+}
+
+$script:App.SetBusy = {
+    param([bool]$IsBusy, [string]$StatusMsg = '')
+    $c = $script:App.Controls
+    $c.BusyProgress.Visibility = if ($IsBusy) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+    foreach ($btnName in @('BtnAnonymize', 'BtnDeanonymize', 'BtnClipMask', 'BtnClipUnmask', 'BtnTestOllama', 'BtnNewSession', 'BtnPurgeSession')) {
+        $c[$btnName].IsEnabled = (-not $IsBusy)
+    }
+    if ($StatusMsg) {
+        & $script:App.SetStatus $StatusMsg '#38BDF8'
+    }
+}
+
+$script:App.AfterClipboardSet = {
+    $sec = [int]$script:App.Config.ClipboardAutoClearSeconds
+    if ($sec -le 0) { return }
+    # V GUI mazeme schranku primo pres DispatcherTimer (bez spousteni externiho powershell.exe procesu)
+    try {
+        $current = [System.Windows.Clipboard]::GetText()
+    }
+    catch { return }
+    if ([string]::IsNullOrEmpty($current)) { return }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $expectedHash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($current))).Replace('-', '') }
+    finally { $sha.Dispose() }
+
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromSeconds($sec)
+    $timer.Tag = $expectedHash
+    $timer.Add_Tick({
+        param($s, $e)
+        $s.Stop()
+        try {
+            $nowText = [System.Windows.Clipboard]::GetText()
+            if (-not [string]::IsNullOrEmpty($nowText)) {
+                $sha2 = [System.Security.Cryptography.SHA256]::Create()
+                try { $h = [BitConverter]::ToString($sha2.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($nowText))).Replace('-', '') }
+                finally { $sha2.Dispose() }
+                if ($h -eq $s.Tag) { [System.Windows.Clipboard]::Clear() }
+            }
+        }
+        catch { Write-Verbose "Clipboard auto-clear failed: $($_.Exception.Message)" }
+    })
+    $timer.Start()
+}
+
+$script:App.UpdateStats = {
+    param($TextBox, $Label)
+    $t = $TextBox.Text
+    $chars = $t.Length
+    $lines = if ($chars -eq 0) { 0 } else { ($t -split "`r?`n").Count }
+    $Label.Text = "$chars znaku | $lines radku"
+}
+
+$script:App.RefreshSessions = {
+    param([string]$SelectId = '')
+    $cmb = $script:App.Controls.CmbSession
+    $prev = if ($SelectId) { $SelectId } elseif ($cmb.SelectedItem) { [string]$cmb.SelectedItem } else { '' }
+    $cmb.Items.Clear()
+    $sessions = @(Get-MaskSession -VaultDirectory $script:App.VaultDir)
+    foreach ($s in $sessions) {
+        $null = $cmb.Items.Add($s.SessionId)
+    }
+    if ($prev -and $cmb.Items.Contains($prev)) {
+        $cmb.SelectedItem = $prev
+    }
+    elseif ($cmb.Items.Count -gt 0) {
+        $cmb.SelectedIndex = 0
+    }
+}
+
+$script:App.RefreshVaultGrid = {
+    $c = $script:App.Controls
+    $sid = [string]$c.CmbSession.SelectedItem
+    if ([string]::IsNullOrWhiteSpace($sid)) {
+        $c.GridVault.ItemsSource = $null
+        $c.LblVaultInfo.Text = 'Zadna aktivni session.'
+        return
+    }
+    try {
+        $pass = $c.TxtPassphrase.SecurePassword
+        $detail = Get-MaskSession -SessionId $sid -Passphrase $pass -VaultDirectory $script:App.VaultDir -IncludeMappings
+        $reveal = [bool]$c.ChkRevealVault.IsChecked
+        $rows = foreach ($m in @($detail.Mappings)) {
+            [pscustomobject]@{
+                Token           = $m.Token
+                Category        = $m.Category
+                Source          = $m.Source
+                DisplayOriginal = if ($reveal) { $m.Original } else { (([string][char]0x2022) * 8) + ' (skryto)' }
+            }
+        }
+        $c.GridVault.ItemsSource = @($rows)
+        $c.LblVaultInfo.Text = "Tokeny: $($detail.MappingCount) | Nevratne redigovano: $($detail.RedactedCount) | Expirace: $($detail.ExpiresAtUtc)"
+    }
+    catch {
+        $c.GridVault.ItemsSource = $null
+        $c.LblVaultInfo.Text = "Nelze nacist Vault: $($_.Exception.Message)"
+    }
+}
+
+$script:App.RunAsync = {
+    param(
+        [scriptblock]$WorkScript,
+        [hashtable]$ArgsMap,
+        [scriptblock]$OnSuccess,
+        [scriptblock]$OnError,
+        [string]$BusyMessage
+    )
+    & $script:App.SetBusy $true $BusyMessage
+
+    $ps = [PowerShell]::Create()
+    # Samostatny soubor nema .psd1: modul se v runspace sestavi z vlozeneho zdroje (New-Module)
+    $null = $ps.AddScript({
+        param($ModPath, $ModSource, $ModArgs, $Work, $Params)
+        if ($ModSource) {
+            New-Module -Name SecMask -ScriptBlock ([scriptblock]::Create($ModSource)) -ArgumentList $ModArgs | Import-Module -Force
+        }
+        else {
+            Import-Module $ModPath -Force
+        }
+        & $Work @Params
+    }).AddArgument($script:App.ModuleFile).AddArgument($script:App.ModuleSource).AddArgument($script:App.ModuleArgs).AddArgument($WorkScript).AddArgument($ArgsMap)
+
+    $asyncResult = $ps.BeginInvoke()
+
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $timer.Tag = @{ PS = $ps; Async = $asyncResult; Success = $OnSuccess; Failure = $OnError }
+    $timer.Add_Tick({
+        param($tickSource, $tickArgs)
+        $ctx = $tickSource.Tag
+        if (-not $ctx.Async.IsCompleted) { return }
+        $tickSource.Stop()
+        & $script:App.SetBusy $false ''
+        try {
+            if ($ctx.PS.HadErrors -and $ctx.PS.Streams.Error.Count -gt 0) {
+                $errMsg = ($ctx.PS.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; '
+                & $ctx.Failure $errMsg
+            }
+            else {
+                $res = $ctx.PS.EndInvoke($ctx.Async)
+                & $ctx.Success $res
+            }
+        }
+        catch {
+            & $ctx.Failure $_.Exception.Message
+        }
+        finally {
+            $ctx.PS.Dispose()
+        }
+    })
+    $timer.Start()
+}
+
+$script:App.LoadFileAsync = {
+    param([string]$Path)
+    # Cteni dokumentu (zejmena PDF pres Word) muze trvat dlouho, proto bezi mimo UI vlakno
+    & $script:App.RunAsync `
+        -BusyMessage "Ctu soubor $([System.IO.Path]::GetFileName($Path))..." `
+        -ArgsMap @{ Path = $Path } `
+        -WorkScript {
+            param($Path)
+            $text = Read-MaskInputFile -Path $Path
+            [pscustomobject]@{ Text = $text; Note = (Get-MaskInputNote) }
+        } `
+        -OnSuccess {
+            param($results)
+            if ($null -eq $results -or $results.Count -eq 0) {
+                & $script:App.SetStatus 'Soubor se nepodarilo nacist (prazdny vysledek).' '#EF4444'
+                return
+            }
+            $r = $results[0]
+            $script:App.Controls.TxtInput.Text = $r.Text
+            if ($r.Note) { & $script:App.SetStatus "Soubor nacten. $($r.Note)" '#F59E0B' }
+            else { & $script:App.SetStatus 'Soubor nacten.' '#10B981' }
+        } `
+        -OnError {
+            param($err)
+            & $script:App.SetStatus "Chyba cteni souboru: $err" '#EF4444'
+        }
+}
+
+$script:App.DoAnonymize = {
+    param([switch]$CopyResultToClipboard)
+    $c = $script:App.Controls
+    $text = $c.TxtInput.Text
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        & $script:App.SetStatus 'Nejprve vlozte text nebo soubor do leveho vstupu.' '#F59E0B'
+        return
+    }
+    $script:App.LastAutoCopy = $CopyResultToClipboard.IsPresent
+    $rawTerms = [string]$c.TxtCustomTerms.Text
+    $customTermsList = @($rawTerms -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $argsMap = @{
+        Text                = $text
+        SessionId           = [string]$c.CmbSession.SelectedItem
+        TokenFormat         = [string]$c.CmbTokenFormat.SelectedItem.Tag
+        UseLocalAI          = [bool]$c.ChkUseLocalAI.IsChecked
+        AllowInsecureOllama = [bool]$c.ChkAllowInsecureOllama.IsChecked
+        DisableEntropy      = (-not [bool]$c.ChkEntropy.IsChecked)
+        StrictRedaction     = [bool]$c.ChkStrictRedaction.IsChecked
+        IncludePromptPrefix = [bool]$c.ChkPromptPrefix.IsChecked
+        OllamaEndpoint      = [string]$c.TxtOllamaEndpoint.Text
+        OllamaModel         = [string]$c.CmbOllamaModel.SelectedItem
+        CustomTerms         = $customTermsList
+        Passphrase          = $c.TxtPassphrase.SecurePassword
+        VaultDirectory      = $script:App.VaultDir
+    }
+    $script:App.Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    & $script:App.RunAsync `
+        -BusyMessage $(if ($argsMap.UseLocalAI) { 'Anonymizuji (Regex + Entropie + Ollama NER)...' } else { 'Anonymizuji (Deterministicky + Entropie)...' }) `
+        -ArgsMap $argsMap `
+        -WorkScript {
+            param($Text, $SessionId, $TokenFormat, $UseLocalAI, $AllowInsecureOllama, $DisableEntropy, $StrictRedaction, $IncludePromptPrefix, $OllamaEndpoint, $OllamaModel, $CustomTerms, $Passphrase, $VaultDirectory)
+            $p = @{
+                Text                = $Text
+                TokenFormat         = $TokenFormat
+                UseLocalAI          = $UseLocalAI
+                AllowInsecureOllama = $AllowInsecureOllama
+                DisableEntropy      = $DisableEntropy
+                StrictRedaction     = $StrictRedaction
+                IncludePromptPrefix = $IncludePromptPrefix
+                VaultDirectory      = $VaultDirectory
+            }
+            if ($SessionId) { $p['SessionId'] = $SessionId }
+            if ($OllamaEndpoint) { $p['OllamaEndpoint'] = $OllamaEndpoint.Trim() }
+            if ($OllamaModel) { $p['OllamaModel'] = $OllamaModel }
+            if ($CustomTerms -and $CustomTerms.Count -gt 0) { $p['CustomTerms'] = $CustomTerms }
+            if ($Passphrase) { $p['Passphrase'] = $Passphrase }
+            Protect-SensitiveText @p
+        } `
+        -OnSuccess {
+            param($results)
+            $script:App.Stopwatch.Stop()
+            if ($null -eq $results -or $results.Count -eq 0) {
+                & $script:App.SetStatus 'Chyba anonymizace: prazdny vysledek.' '#EF4444'
+                return
+            }
+            $res = $results[0]
+            $c2 = $script:App.Controls
+            $c2.TxtOutput.Text = $res.MaskedText
+            $c2.GridAudit.ItemsSource = @($res.Events)
+            if ($script:App.LastAutoCopy -and -not [string]::IsNullOrEmpty($res.MaskedText)) {
+                [System.Windows.Clipboard]::SetText($res.MaskedText)
+                & $script:App.AfterClipboardSet
+            }
+            & $script:App.RefreshSessions $res.SessionId
+            & $script:App.RefreshVaultGrid
+
+            $catSummary = ''
+            if ($res.Events.Count -gt 0) {
+                $catParts = @($res.Events | Group-Object Category | Sort-Object Count -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Name): $($_.Count)" })
+                $catSummary = " [$($catParts -join ', ')]"
+            }
+            $aiTag = if ($res.LocalAIUsed) { 'Ollama NER: ANO' } elseif ($res.LocalAIError) { "Ollama nepouzita (fallback): $($res.LocalAIError)" } else { 'Ollama: Vypnuto' }
+            $clipNote = if ($script:App.LastAutoCopy) { if (Test-ClipboardHistoryEnabled) { ' (zkopirovano do schranky; POZOR: historie schranky Win+V je zapnuta a uchova puvodni text)' } else { ' (zkopirovano do schranky)' } } else { '' }
+            $c2.LblOutputSub.Text = "Session: $($res.SessionId) | Nahrazeno: $($res.ReplacedCount) | Unikatni tokeny: $($res.UniqueTokens) | $aiTag"
+            & $script:App.SetStatus "Hotovo za $($script:App.Stopwatch.ElapsedMilliseconds) ms$clipNote. Nahrazeno $($res.ReplacedCount) vyskytu$catSummary." '#10B981'
+        } `
+        -OnError {
+            param($err)
+            & $script:App.SetStatus "Chyba anonymizace: $err" '#EF4444'
+        }
+}
+
+$script:App.DoDeanonymize = {
+    param([switch]$CopyResultToClipboard)
+    $c = $script:App.Controls
+    $text = $c.TxtInput.Text
+    $sid = [string]$c.CmbSession.SelectedItem
+    if ([string]::IsNullOrWhiteSpace($sid)) {
+        & $script:App.SetStatus 'Vyberte SessionId, podle ktereho se maji hodnoty vratit.' '#F59E0B'
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        & $script:App.SetStatus 'Vlozte odpoved AI do leveho vstupu.' '#F59E0B'
+        return
+    }
+    $script:App.LastAutoCopy = $CopyResultToClipboard.IsPresent
+    $argsMap = @{
+        Text           = $text
+        SessionId      = $sid
+        Passphrase     = $c.TxtPassphrase.SecurePassword
+        VaultDirectory = $script:App.VaultDir
+    }
+    & $script:App.RunAsync `
+        -BusyMessage "Deanonymizuji podle session '$sid'..." `
+        -ArgsMap $argsMap `
+        -WorkScript {
+            param($Text, $SessionId, $Passphrase, $VaultDirectory)
+            $p = @{ Text = $Text; SessionId = $SessionId; VaultDirectory = $VaultDirectory }
+            if ($Passphrase) { $p['Passphrase'] = $Passphrase }
+            Unprotect-SensitiveText @p
+        } `
+        -OnSuccess {
+            param($results)
+            if ($null -eq $results -or $results.Count -eq 0) {
+                & $script:App.SetStatus 'Chyba deanonymizace: prazdny vysledek.' '#EF4444'
+                return
+            }
+            $res = $results[0]
+            $c2 = $script:App.Controls
+            $c2.TxtOutput.Text = $res.RestoredText
+            if ($script:App.LastAutoCopy -and -not [string]::IsNullOrEmpty($res.RestoredText)) {
+                [System.Windows.Clipboard]::SetText($res.RestoredText)
+                & $script:App.AfterClipboardSet
+            }
+            $warnText = if ($res.UnresolvedTokens.Count -gt 0) { " | NEROZPOZNANE: $($res.UnresolvedTokens -join ', ')" } else { '' }
+            $c2.LblOutputSub.Text = "Obnoveno tokenu: $($res.ReplacedCount)$warnText"
+            if ($res.UnresolvedTokens.Count -gt 0) {
+                & $script:App.SetStatus "Deanonymizovano $($res.ReplacedCount) tokenu, ale $($res.UnresolvedTokens.Count) tokenu nebylo nalezeno v session '$($res.SessionId)'." '#F59E0B'
+            }
+            else {
+                $clipNote = if ($script:App.LastAutoCopy) { ' (zkopirovano do schranky)' } else { '' }
+                & $script:App.SetStatus "Deanonymizace uspesna: obnoveno $($res.ReplacedCount) tokenu$clipNote." '#10B981'
+            }
+        } `
+        -OnError {
+            param($err)
+            & $script:App.SetStatus "Chyba deanonymizace: $err" '#EF4444'
+        }
+}
+
+# --- Wire Event Handlers ---
+$ctrl.TxtInput.Add_TextChanged({ & $script:App.UpdateStats $script:App.Controls.TxtInput $script:App.Controls.LblInputStats })
+$ctrl.TxtOutput.Add_TextChanged({ & $script:App.UpdateStats $script:App.Controls.TxtOutput $script:App.Controls.LblOutputStats })
+
+$ctrl.ChkWordWrap.Add_Checked({
+    $script:App.Controls.TxtInput.TextWrapping = [System.Windows.TextWrapping]::Wrap
+    $script:App.Controls.TxtOutput.TextWrapping = [System.Windows.TextWrapping]::Wrap
+})
+$ctrl.ChkWordWrap.Add_Unchecked({
+    $script:App.Controls.TxtInput.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+    $script:App.Controls.TxtOutput.TextWrapping = [System.Windows.TextWrapping]::NoWrap
+})
+
+$ctrl.ChkRevealVault.Add_Checked({ & $script:App.RefreshVaultGrid })
+$ctrl.ChkRevealVault.Add_Unchecked({ & $script:App.RefreshVaultGrid })
+$ctrl.CmbSession.Add_SelectionChanged({ & $script:App.RefreshVaultGrid })
+
+$ctrl.TxtInput.Add_PreviewDragOver({
+    param($s, $e)
+    if ($e.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+        $e.Effects = [System.Windows.DragDropEffects]::Copy
+        $e.Handled = $true
+    }
+})
+$ctrl.TxtInput.Add_Drop({
+    param($s, $e)
+    if ($e.Data.GetDataPresent([System.Windows.DataFormats]::FileDrop)) {
+        $files = $e.Data.GetData([System.Windows.DataFormats]::FileDrop)
+        if ($files -and $files.Length -gt 0) {
+            $file = $files[0]
+            & $script:App.LoadFileAsync $file
+        }
+    }
+})
+
+$ctrl.BtnPasteInput.Add_Click({
+    $clip = [System.Windows.Clipboard]::GetText()
+    if ([string]::IsNullOrEmpty($clip)) {
+        & $script:App.SetStatus 'Schranka neobsahuje text.' '#F59E0B'
+        return
+    }
+    $script:App.Controls.TxtInput.Text = $clip
+    & $script:App.SetStatus 'Text vlozen ze schranky.' '#10B981'
+})
+
+$ctrl.BtnClearInput.Add_Click({
+    $script:App.Controls.TxtInput.Clear()
+    & $script:App.SetStatus 'Vstup vymazan.' '#94A3B8'
+})
+
+$ctrl.BtnOpenFile.Add_Click({
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Vyberte soubor (dokument, e-mail, log, JSON, zdrojovy kod, text)'
+    $dlg.Filter = 'Dokumenty a e-maily|*.docx;*.docm;*.xlsx;*.xlsm;*.pptx;*.pptm;*.pdf;*.msg;*.eml;*.html;*.htm;*.rtf|Logy, kod a text|*.log;*.txt;*.json;*.xml;*.csv;*.yaml;*.yml;*.ps1;*.py;*.cs;*.js;*.ts;*.config|Vsechny soubory|*.*'
+    if ($dlg.ShowDialog() -eq $true) {
+        & $script:App.LoadFileAsync $dlg.FileName
+    }
+})
+
+$ctrl.BtnCopyOutput.Add_Click({
+    $outTxt = $script:App.Controls.TxtOutput.Text
+    if ([string]::IsNullOrEmpty($outTxt)) {
+        & $script:App.SetStatus 'Vystup je prazdny.' '#F59E0B'
+        return
+    }
+    [System.Windows.Clipboard]::SetText($outTxt)
+    & $script:App.AfterClipboardSet
+    & $script:App.SetStatus 'Vystup zkopirovan do schranky.' '#10B981'
+})
+
+$ctrl.BtnSaveFile.Add_Click({
+    $outTxt = $script:App.Controls.TxtOutput.Text
+    if ([string]::IsNullOrEmpty($outTxt)) {
+        & $script:App.SetStatus 'Vystup je prazdny.' '#F59E0B'
+        return
+    }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Title = 'Ulozit vystup'
+    $dlg.Filter = 'Textovy soubor (*.txt)|*.txt|Log (*.log)|*.log|JSON (*.json)|*.json|PowerShell (*.ps1)|*.ps1|Vsechny soubory|*.*'
+    $dlg.DefaultExt = '.txt'
+    $dlg.AddExtension = $true
+    if ($dlg.ShowDialog() -eq $true) {
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($dlg.FileName, $outTxt, $utf8NoBom)
+        & $script:App.SetStatus "Ulozeno do: $($dlg.FileName)" '#10B981'
+    }
+})
+
+$ctrl.BtnMoveOutputToInput.Add_Click({
+    $c = $script:App.Controls
+    if (-not [string]::IsNullOrEmpty($c.TxtOutput.Text)) {
+        $c.TxtInput.Text = $c.TxtOutput.Text
+        $c.TxtOutput.Clear()
+        & $script:App.SetStatus 'Vystup presunut do vstupu.' '#38BDF8'
+    }
+})
+
+$ctrl.BtnRefreshSessions.Add_Click({
+    & $script:App.RefreshSessions
+    & $script:App.RefreshVaultGrid
+    & $script:App.SetStatus 'Seznam sessions obnoven.' '#94A3B8'
+})
+
+$ctrl.BtnNewSession.Add_Click({
+    $c = $script:App.Controls
+    $fmt = [string]$c.CmbTokenFormat.SelectedItem.Tag
+    $pass = $c.TxtPassphrase.SecurePassword
+    $p = @{ TokenFormat = $fmt; VaultDirectory = $script:App.VaultDir }
+    if ($pass.Length -gt 0) { $p['Passphrase'] = $pass }
+    $ns = New-MaskSession @p
+    & $script:App.RefreshSessions $ns.SessionId
+    & $script:App.RefreshVaultGrid
+    & $script:App.SetStatus "Vytvorena nova session: $($ns.SessionId)" '#10B981'
+})
+
+$ctrl.BtnPurgeSession.Add_Click({
+    $sid = [string]$script:App.Controls.CmbSession.SelectedItem
+    if ([string]::IsNullOrWhiteSpace($sid)) { return }
+    $ans = [System.Windows.MessageBox]::Show(
+        "Opravdu chcete nevratne smazat Vault pro session '$sid'?`nPozdejsi deanonymizace teto session jiz nebude mozna.",
+        'Potvrdit smazani Vaultu',
+        [System.Windows.MessageBoxButton]::YesNo,
+        [System.Windows.MessageBoxImage]::Warning
+    )
+    if ($ans -eq [System.Windows.MessageBoxResult]::Yes) {
+        $null = Remove-MaskSession -SessionId $sid -VaultDirectory $script:App.VaultDir -Confirm:$false
+        & $script:App.RefreshSessions
+        & $script:App.RefreshVaultGrid
+        & $script:App.SetStatus "Session '$sid' bezpecne smazana." '#10B981'
+    }
+})
+
+$ctrl.BtnTestOllama.Add_Click({
+    $ep = [string]$script:App.Controls.TxtOllamaEndpoint.Text
+    if ([string]::IsNullOrWhiteSpace($ep)) { $ep = $script:App.Config.OllamaEndpoint }
+    $ep = $ep.Trim()
+    & $script:App.RunAsync `
+        -BusyMessage "Overuji spojeni na $ep..." `
+        -ArgsMap @{ Endpoint = $ep } `
+        -WorkScript {
+            param($Endpoint)
+            Test-OllamaConnection -Endpoint $Endpoint -TimeoutSeconds 5
+        } `
+        -OnSuccess {
+            param($results)
+            if ($null -eq $results -or $results.Count -eq 0) { return }
+            $r = $results[0]
+            $c = $script:App.Controls
+            if ($r.Reachable) {
+                $c.OllamaStatusDot.Fill = ([System.Windows.Media.BrushConverter]::new()).ConvertFromString('#10B981')
+                $c.OllamaStatusText.Text = "Ollama Online ($($r.Models.Count) modelu)"
+                $prevModel = [string]$c.CmbOllamaModel.SelectedItem
+                $c.CmbOllamaModel.Items.Clear()
+                foreach ($m in @($r.Models)) { $null = $c.CmbOllamaModel.Items.Add($m) }
+                if ($prevModel -and $c.CmbOllamaModel.Items.Contains($prevModel)) {
+                    $c.CmbOllamaModel.SelectedItem = $prevModel
+                }
+                elseif ($c.CmbOllamaModel.Items.Count -gt 0) {
+                    $c.CmbOllamaModel.SelectedIndex = 0
+                }
+                & $script:App.SetStatus "Ollama dostupna na $($r.Endpoint)" '#10B981'
+            }
+            else {
+                $c.OllamaStatusDot.Fill = ([System.Windows.Media.BrushConverter]::new()).ConvertFromString('#EF4444')
+                $c.OllamaStatusText.Text = 'Ollama Offline'
+                & $script:App.SetStatus "Ollama nedostupna ($($r.Error)). Deterministicka ochrana je plne funkcni." '#F59E0B'
+            }
+        } `
+        -OnError {
+            param($err)
+            $c = $script:App.Controls
+            $c.OllamaStatusDot.Fill = ([System.Windows.Media.BrushConverter]::new()).ConvertFromString('#EF4444')
+            $c.OllamaStatusText.Text = 'Ollama Offline'
+            & $script:App.SetStatus "Chyba testu Ollama: $err" '#EF4444'
+        }
+})
+
+$ctrl.BtnAnonymize.Add_Click({ & $script:App.DoAnonymize })
+$ctrl.BtnDeanonymize.Add_Click({ & $script:App.DoDeanonymize })
+$ctrl.BtnClipMask.Add_Click({
+    $clip = [System.Windows.Clipboard]::GetText()
+    if ([string]::IsNullOrEmpty($clip)) {
+        & $script:App.SetStatus 'Schranka je prazdna.' '#F59E0B'
+        return
+    }
+    $script:App.Controls.TxtInput.Text = $clip
+    & $script:App.DoAnonymize -CopyResultToClipboard
+})
+$ctrl.BtnClipUnmask.Add_Click({
+    $clip = [System.Windows.Clipboard]::GetText()
+    if ([string]::IsNullOrEmpty($clip)) {
+        & $script:App.SetStatus 'Schranka je prazdna.' '#F59E0B'
+        return
+    }
+    $script:App.Controls.TxtInput.Text = $clip
+    & $script:App.DoDeanonymize -CopyResultToClipboard
+})
+$ctrl.TxtInput.Add_PreviewKeyDown({
+    param($s, $e)
+    if ($e.Key -eq [System.Windows.Input.Key]::Return -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
+        $e.Handled = $true
+        if ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) {
+            & $script:App.DoDeanonymize
+        }
+        else {
+            & $script:App.DoAnonymize
+        }
+    }
+})
+
+& $script:App.RefreshSessions
+& $script:App.RefreshVaultGrid
+
+if ($NoShow) {
+    return $script:App
+}
+
+$null = $window.ShowDialog()
+'@
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:LocalConfigPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'local.config.psd1' } else { $null }
+$script:ModuleArgs = @($script:SecMaskDefaultConfigText, $script:LocalConfigPath)
+$script:SelfPath = $PSCommandPath
+$script:ModulePathText = $null
+New-Module -Name SecMask -ScriptBlock ([scriptblock]::Create($script:ModuleSourceText)) -ArgumentList $script:ModuleArgs | Import-Module -Force
+
+$script:GuiLauncher = {
+    param([string]$VaultDir)
+    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq [System.Threading.ApartmentState]::STA) {
+        # Telo GUI se spousti v aktualnim scope (dot-source), aby $script:App fungovalo stejne jako v samostatnem skriptu
+        $VaultDirectory = $VaultDir
+        . ([scriptblock]::Create($script:GuiSourceText))
+    }
+    else {
+        $guiArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$($script:SelfPath)`"", '-Mode', 'Gui')
+        if ($VaultDir) { $guiArgs += @('-VaultDirectory', "`"$VaultDir`"") }
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $guiArgs
+    }
+}
+
+
+if ($AskPassphrase) {
+    $Passphrase = Read-Host -Prompt 'Passphrase' -AsSecureString
+}
+
+function Resolve-CliPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+function Read-InputContent {
+    param([string]$File, [string]$InlineText, [switch]$FromClipboard)
+    if ($FromClipboard) {
+        $c = Get-Clipboard -Raw
+        if ([string]::IsNullOrEmpty($c)) { throw "Schranka je prazdna." }
+        return $c
+    }
+    if ($File) {
+        $content = Read-MaskInputFile -Path (Resolve-CliPath $File)
+        $note = Get-MaskInputNote
+        if ($note) { Write-Warning $note }
+        return $content
+    }
+    if ($PSBoundParameters.ContainsKey('InlineText') -and $null -ne $InlineText -and $InlineText.Length -gt 0) {
+        return $InlineText
+    }
+    throw "Zadejte -InputFile, -Text nebo -Clipboard."
+}
+
+function Write-OutputContent {
+    param([string]$Content, [string]$OutFile, [switch]$ToClipboard)
+    if ($ToClipboard) {
+        Set-Clipboard -Value $Content
+        Write-Host "[OK] Vysledek ulozen do schranky." -ForegroundColor Green
+        if (Test-ClipboardHistoryEnabled) {
+            Write-Warning 'Historie schranky Windows (Win+V) je zapnuta: puvodni citlivy text v ni muze zustat. Vypnete ji v Nastaveni > System > Schranka nebo ji vymazte.'
+        }
+        $clearSec = if ($ClearClipboardSeconds -ge 0) { $ClearClipboardSeconds } else { [int]$(if ($cfgOverride) { $cfgOverride } else { Get-SecMaskConfig }).ClipboardAutoClearSeconds }
+        if ($clearSec -gt 0) {
+            Start-ClipboardAutoClear -Seconds $clearSec
+            Write-Host "[OK] Schranka bude za $clearSec s vymazana (pokud se jeji obsah nezmeni)." -ForegroundColor Yellow
+        }
+    }
+    elseif ($OutFile) {
+        $resolvedOut = Resolve-CliPath $OutFile
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($resolvedOut, $Content, $utf8NoBom)
+        Write-Host "[OK] Vysledek zapsan do: $resolvedOut" -ForegroundColor Green
+    }
+    else {
+        Write-Output $Content
+    }
+}
+
+$cfgOverride = if ($ConfigPath) { Get-SecMaskConfig -CustomConfigPath (Resolve-CliPath $ConfigPath) } else { $null }
+$resolvedVaultDir = if ($VaultDirectory) { Resolve-CliPath $VaultDirectory } else { $null }
+
+# Pokud je spusteno bez parametru, nabidne interaktivni SOC menu
+if (-not $Mode) {
+    $cfg = if ($cfgOverride) { $cfgOverride } else { Get-SecMaskConfig }
+    Write-Host "=== SecMask CLI (CyberSec Anonymizer & De-anonymizer) ===" -ForegroundColor Cyan
+    Write-Host "1) Anonymizovat schranku (Clipboard -> Clipboard)"
+    Write-Host "2) Deanonymizovat schranku (Clipboard -> Clipboard)"
+    Write-Host "3) Vypsat aktivni sessions"
+    Write-Host "4) Otestovat spojeni na Ollama ($($cfg.OllamaEndpoint))"
+    Write-Host "5) Bezpecne smazat session (PurgeSession)"
+    Write-Host "6) Spustit graficke rozhrani (GUI)"
+    $choice = Read-Host "Volba [1-6]"
+    switch ($choice) {
+        '1' {
+            $aiAns = Read-Host "Pouzit lokalni Ollama NER? [y/N]"
+            $csAns = Read-Host "Rezim CodeSafe pro zdrojovy kod? [y/N]"
+            $mParams = @{
+                UseLocalAI          = ($aiAns -match '^[ya]')
+                AllowInsecureOllama = $AllowInsecureOllama
+                StrictRedaction     = $StrictRedaction
+                TokenFormat         = $(if ($csAns -match '^[ya]') { 'CodeSafe' } else { 'Bracket' })
+                IncludePromptPrefix = $true
+            }
+            if ($Passphrase) { $mParams['Passphrase'] = $Passphrase }
+            if ($ClearClipboardSeconds -ge 0) { $mParams['ClearClipboardAfterSeconds'] = $ClearClipboardSeconds }
+            if ($resolvedVaultDir) { $mParams['VaultDirectory'] = $resolvedVaultDir }
+            if ($cfgOverride) { $mParams['Config'] = $cfgOverride }
+            $res = Invoke-MaskClipboard @mParams
+            Write-Host "[OK] SessionId: $($res.SessionId) | Nahrazeno: $($res.ReplacedCount) | Unikatnich tokenu: $($res.UniqueTokens)" -ForegroundColor Green
+            Write-Host "Anonymizovany text je ve schrance. Toto SessionId si uschovejte pro navrat hodnot." -ForegroundColor Yellow
+        }
+        '2' {
+            $sid = Read-Host "Zadejte SessionId"
+            $uParams = @{ SessionId = $sid }
+            if ($Passphrase) { $uParams['Passphrase'] = $Passphrase }
+            if ($ClearClipboardSeconds -ge 0) { $uParams['ClearClipboardAfterSeconds'] = $ClearClipboardSeconds }
+            if ($resolvedVaultDir) { $uParams['VaultDirectory'] = $resolvedVaultDir }
+            if ($cfgOverride) { $uParams['Config'] = $cfgOverride }
+            $res = Invoke-UnmaskClipboard @uParams
+            Write-Host "[OK] Obnoveno tokenu: $($res.ReplacedCount). Vysledek je ve schrance." -ForegroundColor Green
+        }
+        '3' {
+            $lsParams = @{}
+            if ($resolvedVaultDir) { $lsParams['VaultDirectory'] = $resolvedVaultDir }
+            Get-MaskSession @lsParams | Format-Table SessionId, TokenFormat, MappingCount, RedactedCount, ExpiresAtUtc -AutoSize
+        }
+        '4' {
+            $ep = if ($OllamaEndpoint) { $OllamaEndpoint } else { $cfg.OllamaEndpoint }
+            Test-OllamaConnection -Endpoint $ep | Format-List
+        }
+        '5' {
+            $sid = Read-Host "Zadejte SessionId ke smazani"
+            if ($sid) {
+                $rmParams = @{ SessionId = $sid; Confirm = $false }
+                if ($resolvedVaultDir) { $rmParams['VaultDirectory'] = $resolvedVaultDir }
+                if (Remove-MaskSession @rmParams) { Write-Host "[OK] Session '$sid' bezpecne smazana." -ForegroundColor Green }
+                else { Write-Warning "Session '$sid' nebyla nalezena." }
+            }
+        }
+        '6' { & $script:GuiLauncher $resolvedVaultDir }
+        default { Write-Warning "Neplatna volba." }
+    }
+    return
+}
+
+switch ($Mode) {
+    'Gui' {
+        & $script:GuiLauncher $resolvedVaultDir
+    }
+    'TestOllama' {
+        $tcParams = @{}
+        if ($OllamaEndpoint) { $tcParams['Endpoint'] = $OllamaEndpoint }
+        elseif ($cfgOverride) { $tcParams['Endpoint'] = $cfgOverride.OllamaEndpoint }
+        Test-OllamaConnection @tcParams | Format-List | Out-Host
+    }
+    'ListSessions' {
+        $lsParams = @{}
+        if ($resolvedVaultDir) { $lsParams['VaultDirectory'] = $resolvedVaultDir }
+        Get-MaskSession @lsParams | Format-Table SessionId, TokenFormat, MappingCount, RedactedCount, PassphraseLocked, ExpiresAtUtc -AutoSize | Out-Host
+    }
+    'PurgeSession' {
+        if (-not $SessionId) { throw "Pro PurgeSession je nutne zadat -SessionId." }
+        $rmParams = @{ SessionId = $SessionId; Confirm = $false }
+        if ($resolvedVaultDir) { $rmParams['VaultDirectory'] = $resolvedVaultDir }
+        $removed = Remove-MaskSession @rmParams
+        if ($removed) { Write-Host "[OK] Session '$SessionId' bezpecne smazana." -ForegroundColor Green }
+        else { Write-Warning "Session '$SessionId' nebyla nalezena." }
+    }
+    'Anonymize' {
+        $raw = Read-InputContent -File $InputFile -InlineText $Text -FromClipboard:$Clipboard
+        $fmt = if ($CodeSafe) { 'CodeSafe' } else { 'Bracket' }
+        $pParams = @{
+            Text                = $raw
+            TokenFormat         = $fmt
+            UseLocalAI          = $UseLocalAI
+            StrictAI            = $StrictAI
+            AllowInsecureOllama = $AllowInsecureOllama
+            DisableEntropy      = $DisableEntropy
+            StrictRedaction     = $StrictRedaction
+            IncludePromptPrefix = $IncludePromptPrefix
+        }
+        if ($SessionId) { $pParams['SessionId'] = $SessionId }
+        if ($OllamaEndpoint) { $pParams['OllamaEndpoint'] = $OllamaEndpoint }
+        if ($OllamaModel) { $pParams['OllamaModel'] = $OllamaModel }
+        if ($CustomTerms) { $pParams['CustomTerms'] = $CustomTerms }
+        if ($Passphrase) { $pParams['Passphrase'] = $Passphrase }
+        if ($resolvedVaultDir) { $pParams['VaultDirectory'] = $resolvedVaultDir }
+        if ($cfgOverride) { $pParams['Config'] = $cfgOverride }
+        $res = Protect-SensitiveText @pParams
+
+        Write-Host "[SecMask] SessionId: $($res.SessionId) | Nahrazeno: $($res.ReplacedCount) | Unikatni tokeny: $($res.UniqueTokens) | Redigovano nevratne: $($res.RedactedCount) | AI: $($res.LocalAIUsed)" -ForegroundColor Cyan
+        if ($ShowAuditSummary -and $res.Events.Count -gt 0) {
+            $res.Events | Group-Object Category | Select-Object Name, Count | Format-Table -AutoSize | Out-Host
+        }
+        Write-OutputContent -Content $res.MaskedText -OutFile $OutputFile -ToClipboard:$Clipboard
+    }
+    'Deanonymize' {
+        if (-not $SessionId) { throw "Pro Deanonymize je nutne zadat -SessionId." }
+        $raw = Read-InputContent -File $InputFile -InlineText $Text -FromClipboard:$Clipboard
+        $uParams = @{ Text = $raw; SessionId = $SessionId }
+        if ($Passphrase) { $uParams['Passphrase'] = $Passphrase }
+        if ($resolvedVaultDir) { $uParams['VaultDirectory'] = $resolvedVaultDir }
+        if ($cfgOverride) { $uParams['Config'] = $cfgOverride }
+        $res = Unprotect-SensitiveText @uParams
+        Write-Host "[SecMask] Obnoveno: $($res.ReplacedCount) | Nerozpoznane: $($res.UnresolvedTokens.Count)" -ForegroundColor Cyan
+        Write-OutputContent -Content $res.RestoredText -OutFile $OutputFile -ToClipboard:$Clipboard
+    }
+}
+
+# SIG # Begin signature block
+# MIJAUAYJKoZIhvcNAQcCoIJAQTCCQD0CAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAoigm4b0fDqSFW
+# 8TWHxSjjOm12KvVF5Y5/vzK2j60W7KCCJZ8wggXkMIIDzKADAgECAhAiKuVykJWL
+# kEKU9corBkulMA0GCSqGSIb3DQEBDAUAMIGCMQswCQYDVQQGEwJVUzEeMBwGA1UE
+# ChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMVMwUQYDVQQDE0pNaWNyb3NvZnQgRW50
+# ZXJwcmlzZSBJZGVudGl0eSBWZXJpZmljYXRpb24gUm9vdCBDZXJ0aWZpY2F0ZSBB
+# dXRob3JpdHkgMjAyMDAeFw0yMDA0MTYxOTAzMDlaFw00NTA0MTYxOTExNDRaMIGC
+# MQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9uMVMw
+# UQYDVQQDE0pNaWNyb3NvZnQgRW50ZXJwcmlzZSBJZGVudGl0eSBWZXJpZmljYXRp
+# b24gUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkgMjAyMDCCAiIwDQYJKoZIhvcN
+# AQEBBQADggIPADCCAgoCggIBAKIgCASP39vOG/TSFEr2uDhwuSkib+EZcgWpfQXR
+# AZqKCOyDp/bpRAw0IOCG9GpwvUOEOpbZRDx9t8jAybXUQd5Z98Y6gyMWqEUWkiwo
+# mz820gdONjmZQz5gVVrilYHoF5pXWVLHEZPi0WiObkXRHWGceF8Dcqbh87KNWSus
+# 7EIIw3R4eJ83mThHsI6o48uLzxJbNtrIn5iHpgJthXW6gm8i3vr5qbx+EJLEsxPp
+# fWXYiOXFQ6uEJ42NKBsqGGRPVB17NXP7OSKg9vAy4Un7ggjwpweaHEJEoTZWFahk
+# /RptUkM1d90cE21HqkXRNR/KVxOy0HHmbourKfF2qiZ7j2gEKZIf16nJDI5yTlkv
+# URvixuwV6jARfZJJfntHHxvqSWk1IwahUry+e3sOvOgjBYzD8CUZiyqCGOIJ68D0
+# ucpMhgUmAkK9Omcq0iUKpmBvlVJn8Akj41fGq2HilL+YGVJMW6j87mNuVYoDuMlr
+# ndjyqYyUJ5ZCzm2CZ4+7wZzWHcDm9RW4T/KADROEhSzqmSeeXjz+zROvDqR96kdI
+# FdgXOFvgKwXz5qpNP5DJl96Llu4Nvj9B/DyeFtULgXvt/5XqCPcWLakdXmPJ12w1
+# z1PE4LYrJJqBgivmKsPVuDZWhILLjWdpIACiFDM/vmBI/bjLTgjfpoQV3R4Daop1
+# pE3ZAgMBAAGjVDBSMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0G
+# A1UdDgQWBBR/BH2AMQwCSexGtN2iZzfqWbDOBjAQBgkrBgEEAYI3FQEEAwIBADAN
+# BgkqhkiG9w0BAQwFAAOCAgEAQmHMN80XpB9ZGCCjuvtoIZyyBt+r7h3UbUlRMMjy
+# LkU45NFtLsVQOZibybHI3vlTRpcpSQMGdrWrthRq8mT1sV0XBFMZ3gFCrmUQyuo7
+# 1IBIcgimj+oRmuDN90Mq9gPXGP6lED8lyFVZulTWPmrYsTVEdyrAMLnOQhaGk1K4
+# 3ydTXDj73Rx3EQwm2HBUjiTjfssC1Kg9mu2H7V/HHAjEwj+jjLQ4UEVC6Sx7h3ZF
+# YfFrWpNxGCb1kwEzRcUdAi7+8PbVJy/P/dnzr+jLzIlUBkyK4dZbHhWMc5mvbbYF
+# +bzftN3UBQDmX+lQIQAxMRV8WEp8t7kBUC4pGutvK++aRaWmVfDI++MW6O/c327A
+# csYcssqOtPiGfQDGInSi0x7D6xXzx0WiZtnAjCLCtaNmLIjGOyyZ1n+OEw26uUkL
+# hqNsQclmJIaeUqkmNu4nEK6Nt9+uP7W2IpnElk+UVQKu2jE3bWiDXJgB+bTWGL65
+# ndAKHFpQE2FxNWBzGrFoVMIySdO9EAJutdbxUaXzVWfwb1wJt74thqKZZWI0oLHS
+# TbAGQKIFHAwsaHu0Ke9ypqrWZpvJMm3sngayJuRdkcLboh/LH5c1qA6hBoiFjiT9
+# yj+X7kUUkalk5x9wyeqck4AEMJc9iV6sFnoV4MOspnykrlN2VfHtFFF9L3ez5RL2
+# K60wggbmMIIEzqADAgECAhMzAALM/hsK7dSrRpuwAAEAAsz+MA0GCSqGSIb3DQEB
+# DAUAMGkxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVNaWNyb3NvZnQgQ29ycG9yYXRp
+# b24xOjA4BgNVBAMTMU1pY3Jvc29mdCBFbnRlcnByaXNlIElEIFZlcmlmaWNhdGlv
+# biBDUyBBT0MgQ0EgMDIwHhcNMjYxMTI0MTkyNTE3WhcNMjYxMTI3MTkyNTE3WjCB
+# pTEPMA0GA1UEERMGMzcwIDA1MQswCQYDVQQGEwJDWjEpMCcGA1UEBx4gAQwAZQBz
+# AGsA6QAgAEIAdQBkARsAagBvAHYAaQBjAGUxIzAhBgNVBAkeGgBMAGkAcABvAHYA
+# 4QAgADEANwA4ADkALwA5MREwDwYDVQQLEwhjb2Rlc2lnbjEQMA4GA1UEChMHamNr
+# Yi5jejEQMA4GA1UEAxMHamNrYi5jejCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCC
+# AYoCggGBAIfCtVGKef4pfcYFdWPJgWN6weXkmpg+gC50QvnD6jFFAXiBTa4Mi4Ny
+# 47EgybKJkmsPMURSePN0Lw4DUpx9jTybbt6hTuEeF37KK0iwayw3vTt5lOM001rO
+# 0b9aVqAzc41R6AkSjNrLujyOzZdaz6douYZj/i2IHB6OcwoTTYO6jKH5RdP0wsiJ
+# 2SDaQgoSP1YwY0S4NZne892zrG466mOEcVsC+KBwd9s9Qnr6iUspNPyoMZQI+QET
+# jaqEsXdqIf8dJaiI9kAUu7TWFEI1bifowbFV8UiUKAqSoqPxfxFEbLsB/1/yEucP
+# vlrNHSFFsIYKqqqh5QsnjBt7wBa6rRwmjpK+dYS38DJceRKdGY6M3B1EWLZmnBa7
+# iLJzERQs8AID9HZLPcOJFOeef4zYxHqCkOklo8ijxVuC8jflg+M/GORXlLA0CR+y
+# jehXgkg+ZjA/YcMKjew8ks0+70ykXhUdP6W/td/OzUHlSO1fL3URSkSyk60jUv4H
+# CraiHecbBQIDAQABo4IByDCCAcQwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMC
+# B4AwXAYDVR0lAQH/BFIwUAYIKwYBBQUHAwMGISsGAQQBgjdhAQMB5EKBrACBqnGB
+# jROCrCLiPoO+aYP3XAYhKwYBBAGCN2EBAwGCiA+DrHeC4kqBhAyCzmbnJIKpUoQC
+# MB0GA1UdDgQWBBQEO0a6l6mZPcACksYVCNnhzU8sUDAfBgNVHSMEGDAWgBTWHYA4
+# 17PFq3494WOlXhoy4W1SezB7BgNVHR8EdDByMHCgbqBshmpodHRwOi8vd3d3Lm1p
+# Y3Jvc29mdC5jb20vcGtpb3BzL2NybC9NaWNyb3NvZnQlMjBFbnRlcnByaXNlJTIw
+# SUQlMjBWZXJpZmljYXRpb24lMjBDUyUyMEFPQyUyMENBJTIwMDIoMSkuY3JsMIGI
+# BggrBgEFBQcBAQR8MHoweAYIKwYBBQUHMAKGbGh0dHA6Ly93d3cubWljcm9zb2Z0
+# LmNvbS9wa2lvcHMvY2VydHMvTWljcm9zb2Z0JTIwRW50ZXJwcmlzZSUyMElEJTIw
+# VmVyaWZpY2F0aW9uJTIwQ1MlMjBBT0MlMjBDQSUyMDAyKDEpLmNydDANBgkqhkiG
+# 9w0BAQwFAAOCAgEAb1/3JdYCZg2kDM4DChVl+opmjBJtnHciMbvyjwPCajTSzzjo
+# yt81vMO3Jwo8o0AR17f5DlX3+v8V0DAwfc2RoCKiWaTvORVSqGH2htSVgODreojx
+# B315ovvCC5xhUUSSWfLbb8i61yk9NxVTf5Bm7NFddrYCDpeciR57kdldQ2c88nQ3
+# TWLvpCJnGHx+0wPs2zaEBVAktjgWc+mUi/xDZdof97agK49Gku14Eb5V7p6DwaL1
+# p3cHfZUFIpu/HYiQq4dcbF5E6B/cwqP0H+uc2UzLD8RMZ/TRDDw4hSTPv9uXXzDt
+# MGVtEO90IhtTgTWqunomjdqdT1boKDUsSZ+v9Ber9u8EVZyjIG7jcXvdmmBwMHLH
+# 9xJW2cn/zo/2mNG9diM6UCJnThOVe0QP2mQz9KEXv09uJbcN5Kcxg2Bx2UG9zFID
+# YHRqougB5RIejzOoqEQ86T6JjtCL8zsJfevQoPGQDFXwLZbGxygRZzXibQX+nURW
+# HtCALPFbX70Acddgr+7zq9onmPXEIGdiAXMaVFY8teXdZegMgN8Yu6CNriDYoUBM
+# VjfFw98NCUnnYspY1Tceu+hkMO8g9yw2l0s4KJ/nU6VLx1xgsN4afGtAy9l9YZ8a
+# FefNUvwm/r+c0aLXXXxpa8OE1qj6Y+CTjvzttvPfQgyG4BtSGx4x+uRrfxEwggbm
+# MIIEzqADAgECAhMzAALM/hsK7dSrRpuwAAEAAsz+MA0GCSqGSIb3DQEBDAUAMGkx
+# CzAJBgNVBAYTAlVTMR4wHAYDVQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xOjA4
+# BgNVBAMTMU1pY3Jvc29mdCBFbnRlcnByaXNlIElEIFZlcmlmaWNhdGlvbiBDUyBB
+# T0MgQ0EgMDIwHhcNMjYxMTI0MTkyNTE3WhcNMjYxMTI3MTkyNTE3WjCBpTEPMA0G
+# A1UEERMGMzcwIDA1MQswCQYDVQQGEwJDWjEpMCcGA1UEBx4gAQwAZQBzAGsA6QAg
+# AEIAdQBkARsAagBvAHYAaQBjAGUxIzAhBgNVBAkeGgBMAGkAcABvAHYA4QAgADEA
+# NwA4ADkALwA5MREwDwYDVQQLEwhjb2Rlc2lnbjEQMA4GA1UEChMHamNrYi5jejEQ
+# MA4GA1UEAxMHamNrYi5jejCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGB
+# AIfCtVGKef4pfcYFdWPJgWN6weXkmpg+gC50QvnD6jFFAXiBTa4Mi4Ny47EgybKJ
+# kmsPMURSePN0Lw4DUpx9jTybbt6hTuEeF37KK0iwayw3vTt5lOM001rO0b9aVqAz
+# c41R6AkSjNrLujyOzZdaz6douYZj/i2IHB6OcwoTTYO6jKH5RdP0wsiJ2SDaQgoS
+# P1YwY0S4NZne892zrG466mOEcVsC+KBwd9s9Qnr6iUspNPyoMZQI+QETjaqEsXdq
+# If8dJaiI9kAUu7TWFEI1bifowbFV8UiUKAqSoqPxfxFEbLsB/1/yEucPvlrNHSFF
+# sIYKqqqh5QsnjBt7wBa6rRwmjpK+dYS38DJceRKdGY6M3B1EWLZmnBa7iLJzERQs
+# 8AID9HZLPcOJFOeef4zYxHqCkOklo8ijxVuC8jflg+M/GORXlLA0CR+yjehXgkg+
+# ZjA/YcMKjew8ks0+70ykXhUdP6W/td/OzUHlSO1fL3URSkSyk60jUv4HCraiHecb
+# BQIDAQABo4IByDCCAcQwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwXAYD
+# VR0lAQH/BFIwUAYIKwYBBQUHAwMGISsGAQQBgjdhAQMB5EKBrACBqnGBjROCrCLi
+# PoO+aYP3XAYhKwYBBAGCN2EBAwGCiA+DrHeC4kqBhAyCzmbnJIKpUoQCMB0GA1Ud
+# DgQWBBQEO0a6l6mZPcACksYVCNnhzU8sUDAfBgNVHSMEGDAWgBTWHYA417PFq349
+# 4WOlXhoy4W1SezB7BgNVHR8EdDByMHCgbqBshmpodHRwOi8vd3d3Lm1pY3Jvc29m
+# dC5jb20vcGtpb3BzL2NybC9NaWNyb3NvZnQlMjBFbnRlcnByaXNlJTIwSUQlMjBW
+# ZXJpZmljYXRpb24lMjBDUyUyMEFPQyUyMENBJTIwMDIoMSkuY3JsMIGIBggrBgEF
+# BQcBAQR8MHoweAYIKwYBBQUHMAKGbGh0dHA6Ly93d3cubWljcm9zb2Z0LmNvbS9w
+# a2lvcHMvY2VydHMvTWljcm9zb2Z0JTIwRW50ZXJwcmlzZSUyMElEJTIwVmVyaWZp
+# Y2F0aW9uJTIwQ1MlMjBBT0MlMjBDQSUyMDAyKDEpLmNydDANBgkqhkiG9w0BAQwF
+# AAOCAgEAb1/3JdYCZg2kDM4DChVl+opmjBJtnHciMbvyjwPCajTSzzjoyt81vMO3
+# Jwo8o0AR17f5DlX3+v8V0DAwfc2RoCKiWaTvORVSqGH2htSVgODreojxB315ovvC
+# C5xhUUSSWfLbb8i61yk9NxVTf5Bm7NFddrYCDpeciR57kdldQ2c88nQ3TWLvpCJn
+# GHx+0wPs2zaEBVAktjgWc+mUi/xDZdof97agK49Gku14Eb5V7p6DwaL1p3cHfZUF
+# Ipu/HYiQq4dcbF5E6B/cwqP0H+uc2UzLD8RMZ/TRDDw4hSTPv9uXXzDtMGVtEO90
+# IhtTgTWqunomjdqdT1boKDUsSZ+v9Ber9u8EVZyjIG7jcXvdmmBwMHLH9xJW2cn/
+# zo/2mNG9diM6UCJnThOVe0QP2mQz9KEXv09uJbcN5Kcxg2Bx2UG9zFIDYHRqougB
+# 5RIejzOoqEQ86T6JjtCL8zsJfevQoPGQDFXwLZbGxygRZzXibQX+nURWHtCALPFb
+# X70Acddgr+7zq9onmPXEIGdiAXMaVFY8teXdZegMgN8Yu6CNriDYoUBMVjfFw98N
+# CUnnYspY1Tceu+hkMO8g9yw2l0s4KJ/nU6VLx1xgsN4afGtAy9l9YZ8aFefNUvwm
+# /r+c0aLXXXxpa8OE1qj6Y+CTjvzttvPfQgyG4BtSGx4x+uRrfxEwggjdMIIGxaAD
+# AgECAhMzAAAAL7kBj3quzyx8AAAAAAAvMA0GCSqGSIb3DQEBDAUAMHgxCzAJBgNV
+# BAYTAlVTMR4wHAYDVQQKExVNaWNyb3NvZnQgQ29ycG9yYXRpb24xSTBHBgNVBAMT
+# QE1pY3Jvc29mdCBFbnRlcnByaXNlIElkZW50aXR5IFZlcmlmaWNhdGlvbiBDb2Rl
+# IFNpZ25pbmcgUENBIDIwMjAwHhcNMjUwNTE0MjI0NjAzWhcNMzEwNTE0MjI0NjAz
+# WjBpMQswCQYDVQQGEwJVUzEeMBwGA1UEChMVTWljcm9zb2Z0IENvcnBvcmF0aW9u
+# MTowOAYDVQQDEzFNaWNyb3NvZnQgRW50ZXJwcmlzZSBJRCBWZXJpZmljYXRpb24g
+# Q1MgQU9DIENBIDAyMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAlFpz
+# IYeXod9c0w1UOtB9cReqvi1eYDbv/rpzTUqvs3Omy46oE93sCfl8Z/fnZo+6njO/
+# j/L9d8i/5Q4sBRDA8AjJmXI8lXSQPamQLg2OdtH2v09nXomB8vw02Yx9JzA9tsnR
+# n9MJV2g8O4dav5/69eZflhxc0eKyy2ZIkwwd8ZmRS4OwC6HwzXQHxPUdIBt3HOdX
+# 1UNBc/gPe/w9qC4r/craPDtO6YjjnaDqrvietAlp532nglPRSjLAFMUfyZZLyRTT
+# /do6n/R/8yRQJ7lWgU7YBbsXVTm89mJLlGbQDFVDY+Flufj4kTf/ePhgpE19BjYF
+# KJdYxtUE3RK+XfdBQ9+mHq6QnV6F3naWJsIEEZkRm7so40HdHq5DyyKClVFPDd57
+# YELuogQM8w59drqThgqyaifsDoSiYkdifE3Z0+UlsbkJ4BYZ+q2u5HCdkjPqXbJI
+# 2gJMeQP95W+VDq97VsGMvTuD4PEP+wHutUTmr1NwaRTdJ7uZbq0Ptx7B39s38f7f
+# l4wWE+qIGnUoiTrrFy95msRISmlOoF6KVWIMlRrooi/K4CJmj5XyRSAyYeSAAwnR
+# J5RiucKLdolngbes9VJ7/uVGFIgfEYb0qkG+znU4PdAdElugjtkvd7AiRxE5U9Vp
+# v0v9QiCLfIRCgfq4L9OENNFyzrvRPGbctqo4Yj0CAwEAAaOCA20wggNpMA4GA1Ud
+# DwEB/wQEAwIBhjASBgkrBgEEAYI3FQEEBQIDAQABMCMGCSsGAQQBgjcVAgQWBBQL
+# 7J0mYTpV+3DL5YIAQKlMQU3lkzAdBgNVHQ4EFgQU1h2AONezxat+PeFjpV4aMuFt
+# UnswVAYDVR0gBE0wSzBJBgRVHSAAMEEwPwYIKwYBBQUHAgEWM2h0dHA6Ly93d3cu
+# bWljcm9zb2Z0LmNvbS9wa2lvcHMvRG9jcy9SZXBvc2l0b3J5Lmh0bTAZBgkrBgEE
+# AYI3FAIEDB4KAFMAdQBiAEMAQTASBgNVHRMBAf8ECDAGAQH/AgEAMB8GA1UdIwQY
+# MBaAFG53Bo+xp5UoHDFPXxVW3te/S7y1MIIBBAYDVR0fBIH8MIH5MIH2oIHzoIHw
+# hnZodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpb3BzL2NybC9NaWNyb3NvZnQl
+# MjBFbnRlcnByaXNlJTIwSWRlbnRpdHklMjBWZXJpZmljYXRpb24lMjBDb2RlJTIw
+# U2lnbmluZyUyMFBDQSUyMDIwMjAuY3JshnZodHRwOi8vY3JsLm1pY3Jvc29mdC5j
+# b20vcGtpb3BzL2NybC9NaWNyb3NvZnQlMjBFbnRlcnByaXNlJTIwSWRlbnRpdHkl
+# MjBWZXJpZmljYXRpb24lMjBDb2RlJTIwU2lnbmluZyUyMFBDQSUyMDIwMjAuY3Js
+# MIIBTwYIKwYBBQUHAQEEggFBMIIBPTCBhAYIKwYBBQUHMAKGeGh0dHA6Ly93d3cu
+# bWljcm9zb2Z0LmNvbS9wa2lvcHMvY2VydHMvTWljcm9zb2Z0JTIwRW50ZXJwcmlz
+# ZSUyMElkZW50aXR5JTIwVmVyaWZpY2F0aW9uJTIwQ29kZSUyMFNpZ25pbmclMjBQ
+# Q0ElMjAyMDIwLmNydDCBhAYIKwYBBQUHMAKGeGh0dHA6Ly9jcmwubWljcm9zb2Z0
+# LmNvbS9wa2lvcHMvY2VydHMvTWljcm9zb2Z0JTIwRW50ZXJwcmlzZSUyMElkZW50
+# aXR5JTIwVmVyaWZpY2F0aW9uJTIwQ29kZSUyMFNpZ25pbmclMjBQQ0ElMjAyMDIw
+# LmNydDAtBggrBgEFBQcwAYYhaHR0cDovL29uZW9jc3AubWljcm9zb2Z0LmNvbS9v
+# Y3NwMA0GCSqGSIb3DQEBDAUAA4ICAQAvfa9pVpwf5JqrL5FoW3hav0tuZKO5+xAm
+# S+ZNN6+8XP5UagNcSqUCemI2UWhDBhj4vJ7IIB4MjlJe7jpsLMBUHPJnaN/r9SZX
+# iaxsmalHtjgUWTB0I/v7hrWlncTyJHn+OE0F55CyrdURgs5heUBm5vCRbfLhklhc
+# vGKc6T+aiTgw+4utjMTQG+kbs+sKLIHt9o/1RHIeD7gjI64Kp68NqU5m1SWY2/Lg
+# 0ULEPH/MTgyvzbVAIwjLteTbx8NARUphTDCNGQZSYeZrSjJf4ZO4fcr8SdGwEdm9
+# xsp8bM1I5HA0AtvNfeL3Vi7QXjR/G92Cec29bdf6/mtb3vcNkgvRzhyX0+0b2wN9
+# +Qnc1VB7pOMbC2CN7O1MIEmHtIhLB55eZhH9WLYRda54RLiRE66IMaJprILj9Z/+
+# NMbmwQyI1ipSk5GwYQnEAsFEQ1Xv4ztR35raeBTyNLduzCWr0CS8zLW5+o5nQEff
+# VOWq1jq2sWn1o07GbZMhIYhSrAzbH769uvxH8cnaSl+JOk2sjk2J20uFlewZTYds
+# uHauvwE+1SO6HeUQZ0b7dvUbCMJgW6DhJnYL9t7O01gH+xxoA867VvGFOWfqNOeQ
+# WIZMELqp1t8lzmyJ3qdtBrCT+sqIM4y0VFh0GTx7oG/EHw5zZKnxlcG/oVdI04Uu
+# k1SKDm1WpDCCCP4wggbmoAMCAQICEzMAAAACDhJ0mbqDzuEAAAAAAAIwDQYJKoZI
+# hvcNAQEMBQAwgYIxCzAJBgNVBAYTAlVTMR4wHAYDVQQKExVNaWNyb3NvZnQgQ29y
+# cG9yYXRpb24xUzBRBgNVBAMTSk1pY3Jvc29mdCBFbnRlcnByaXNlIElkZW50aXR5
+# IFZlcmlmaWNhdGlvbiBSb290IENlcnRpZmljYXRlIEF1dGhvcml0eSAyMDIwMB4X
+# DTIwMDUwNzE5MjE1M1oXDTM1MDUwNzE5MzE1M1oweDELMAkGA1UEBhMCVVMxHjAc
+# BgNVBAoTFU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjFJMEcGA1UEAxNATWljcm9zb2Z0
+# IEVudGVycHJpc2UgSWRlbnRpdHkgVmVyaWZpY2F0aW9uIENvZGUgU2lnbmluZyBQ
+# Q0EgMjAyMDCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALcImPbFbWXn
+# pfY/e2HUi50wNTZdhLGNmkWryvdq0rqkNEfiRtAolvYZBMmHuEUm7uRrScg56EDW
+# yvnsMBDoQGuzgfvvw/bJZw1qHmV7nYR+FXQLibYM1uudUi670zZjWlGv9alRbFCW
+# Y4MVu+ofu1tLY/rg4/vBMRydIwuQK6goGmKpf1ohMaR42bVHmogkKj3NcEBuTEbX
+# /tK6diPrUmkBb0xZWmfpF0XHASjbCRfSOKQQ5Ppknmk62WL94kzU8kn5WgtieiMh
+# hgkG3oq0mYqtVmgsmS4u9SVT//ZyfCzNQl1SZXOROnBO/MVkerGq407hA9AQJmwm
+# tzw0SyUgF00zOWAPOaebMkrNFv/5RE1QKdd9jROY7KBtlW4u09+ROVHsj1uosPNM
+# YHLh7hTbtJtqusbgu9r/uU24rLtM3o3WV7eceE0bUqGxvLO0Sh3GEzmKnplw375z
+# NRz+u1tpcq3qo5/MrBMYAv136fRq0hD9jKEQyOR6LAAW28Tz/8F8XmVgLeEn+4JH
+# Y0V9MUJiz9VgatZqhPMZgRJB/EzLswjpZ1IePadatBE4E+0G3mwKFoYGwkMz81UK
+# jywWOyHux1UwCcxXVqTde6K3hZOIWmZQsa6iNmhGRfwTXMb4qVP+838YZ4QuTqxK
+# oVlHwent5Ip7sUnLlADn+2xGUYd8HYjlAgMBAAGjggN0MIIDcDAOBgNVHQ8BAf8E
+# BAMCAYYwEAYJKwYBBAGCNxUBBAMCAQAwHQYDVR0OBBYEFG53Bo+xp5UoHDFPXxVW
+# 3te/S7y1MFQGA1UdIARNMEswSQYEVR0gADBBMD8GCCsGAQUFBwIBFjNodHRwOi8v
+# d3d3Lm1pY3Jvc29mdC5jb20vcGtpb3BzL0RvY3MvUmVwb3NpdG9yeS5odG0wGQYJ
+# KwYBBAGCNxQCBAweCgBTAHUAYgBDAEEwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSME
+# GDAWgBR/BH2AMQwCSexGtN2iZzfqWbDOBjCCAR8GA1UdHwSCARYwggESMIIBDqCC
+# AQqgggEGhoGAaHR0cDovL3d3dy5taWNyb3NvZnQuY29tL3BraW9wcy9jcmwvTWlj
+# cm9zb2Z0JTIwRW50ZXJwcmlzZSUyMElkZW50aXR5JTIwVmVyaWZpY2F0aW9uJTIw
+# Um9vdCUyMENlcnRpZmljYXRlJTIwQXV0aG9yaXR5JTIwMjAyMC5jcmyGgYBodHRw
+# Oi8vY3JsLm1pY3Jvc29mdC5jb20vcGtpb3BzL2NybC9NaWNyb3NvZnQlMjBFbnRl
+# cnByaXNlJTIwSWRlbnRpdHklMjBWZXJpZmljYXRpb24lMjBSb290JTIwQ2VydGlm
+# aWNhdGUlMjBBdXRob3JpdHklMjAyMDIwLmNybDCCAWUGCCsGAQUFBwEBBIIBVzCC
+# AVMwgY8GCCsGAQUFBzAChoGCaHR0cDovL3d3dy5taWNyb3NvZnQuY29tL3BraW9w
+# cy9jZXJ0cy9NaWNyb3NvZnQlMjBFbnRlcnByaXNlJTIwSWRlbnRpdHklMjBWZXJp
+# ZmljYXRpb24lMjBSb290JTIwQ2VydGlmaWNhdGUlMjBBdXRob3JpdHklMjAyMDIw
+# LmNydDAtBggrBgEFBQcwAYYhaHR0cDovL29uZW9jc3AubWljcm9zb2Z0LmNvbS9v
+# Y3NwMIGPBggrBgEFBQcwAoaBgmh0dHA6Ly9jcmwubWljcm9zb2Z0LmNvbS9wa2lv
+# cHMvY2VydHMvTWljcm9zb2Z0JTIwRW50ZXJwcmlzZSUyMElkZW50aXR5JTIwVmVy
+# aWZpY2F0aW9uJTIwUm9vdCUyMENlcnRpZmljYXRlJTIwQXV0aG9yaXR5JTIwMjAy
+# MC5jcnQwDQYJKoZIhvcNAQEMBQADggIBAEOPTSbE8ZS+27tiiB9a9kb5VKUg6eSU
+# g+OQooHiYa86VpbgCXfTIvjO9B5opUBnTFBtHzhzyH3uqKrk4um6CFVNqmA3hl+R
+# T+ExJZUEeaz/3g5beCfk3LxkfA1DWfzBulQGVymyRs//6r/ZqVnvQk69gBcB/GLQ
+# yIxvE9zeSXEN/L7z7LtzyoqEuNaFfIv34WL1ed9++uBZ+xd5wUIKh+z38+OaqdjN
+# XHxE+gq9dQsDD+epeyhkblTebL7kPxwEz6ISVEf4CDnLuwgaAr3NeGqp2OKE27ba
+# OgVNVFSyHhcPThYi5hvK0Vcx70ml9j8yBL0ZQ5Xd1RSzkPCLbKvCTvqJujGJHoEc
+# FBTFSoeaafNfh3wqlDlesp8sqgvGxe6PPHP7czrf8Ekz1g0dKD0TN3OO1u+SHYcr
+# GPXRRpx4tA9EQFwqYc4fNXMZT7AL1lEsP9gzqzpoPtB2EuWBRxmeAc6Y5hiYIH4t
+# UYuWJZ8oOOLJC5/8NnGuV0aGVAqQsQFokMLeJQX2LVBI06PQR2FcXWkGVbqu0n0r
+# U4uIQW/cMLqO+FeAL2CDwo/0hh3nUMq6Qh+9y/8hqYjtVI1C5pt6qkjFCyVcmTCg
+# t8xmpm6ILGxJ13xkdUSj6IJdYf1ScNMOGcJUziyZvKWsc9iu7N3G5UpfEmI9pbAi
+# QWgB3Ph2sP7iMYIaBzCCGgMCAQEwgYAwaTELMAkGA1UEBhMCVVMxHjAcBgNVBAoT
+# FU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjE6MDgGA1UEAxMxTWljcm9zb2Z0IEVudGVy
+# cHJpc2UgSUQgVmVyaWZpY2F0aW9uIENTIEFPQyBDQSAwMgITMwACzP4bCu3Uq0ab
+# sAABAALM/jANBglghkgBZQMEAgEFAKBeMBAGCisGAQQBgjcCAQwxAjAAMBkGCSqG
+# SIb3DQEJAzEMBgorBgEEAYI3AgEEMC8GCSqGSIb3DQEJBDEiBCAA6FEIQfBQOHVR
+# aPZJttl2PmD7hfuYTnNilaZmfY6xujANBgkqhkiG9w0BAQEFAASCAYA7p9zKrKKv
+# eVB4ti9aHXBgiJEJqr0FJdAysUB3nDrcqzyBlRhPzyHwEYdObBCwd4i7+h6pG0ww
+# N+QFPpQ1+WfnY6KqPze8ukbMPtEJhaGEB0WJreGkSLN49IKxk+gCH0+z7watuHXO
+# dLY6YKFGAK2irM20fYaff20OJMpZjhWvQHaxC6//yRBR3zbtGl+Ydc+BQA0ahNaE
+# XyN9K63EBwouBrpycbZKYbI5f0Y4BUzE4t3RwDnLyLBrstOIntViCbo6Mc/6Xkhd
+# KmJ0GNvtjltarpqo4mFcYwopDLiIw8ZSvdZc+owVOz7TyYrSX8hXKULnT59G8RnD
+# ngJ4V0yrNjHvpkiKDBwVp9PN9cXWaJR/UhDMTD14Zke8htw42N+MTARrS/I17Ty4
+# TRtDz5w9fkHLO13ZuVxYWqkMmtrHAg8nZPvNjA1XA1/suFZnI27vTRTy/kXhzE26
+# cuA/bDu3jE7pNA69mpN6Dhw1cy6GEGAZK6zt6jYkyx7RySoOS9oqkIihghd3MIIX
+# cwYKKwYBBAGCNwMDATGCF2MwghdfBgkqhkiG9w0BBwKgghdQMIIXTAIBAzEPMA0G
+# CWCGSAFlAwQCAQUAMHgGCyqGSIb3DQEJEAEEoGkEZzBlAgEBBglghkgBhv1sBwEw
+# MTANBglghkgBZQMEAgEFAAQg6TksZ4Lt6qZ91qgkE0Ic1M5E5sadiDyTXGIuWD9t
+# mYUCEQDIl1wogh/VS7+4c3zxepdrGA8yMDI2MTEyNjE1MDMxNlqgghM6MIIG7TCC
+# BNWgAwIBAgIQCE/cM09+RU7bww+P+ZIYNTANBgkqhkiG9w0BAQsFADBpMQswCQYD
+# VQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lD
+# ZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUg
+# Q0ExMB4XDTI2MDgwNTAwMDAwMFoXDTM3MTEwNDIzNTk1OVowYzELMAkGA1UEBhMC
+# VVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMTswOQYDVQQDEzJEaWdpQ2VydCBT
+# SEEyNTYgUlNBNDA5NiBUaW1lc3RhbXAgUmVzcG9uZGVyIDIwMjYgMTCCAiIwDQYJ
+# KoZIhvcNAQEBBQADggIPADCCAgoCggIBALZ7pvLJ/s1K+NSbTGWz/TjGMPh8CQ6R
+# ucZCLv5anHzWJjF/NWJrFIhy24fcpKXlgRiky4WAawDfU3YP0BMxt9l3Dm5oCG5Z
+# 69AqEN1kgHg2epx+l+lZBcmJCcN0ASURML5uFIS80sZsDwO3BSkUxDjLJhBI+qiZ
+# P3aixAC/qEGLjsBNlLol9VZ7pfGEXiMlneJIC5/YKuizVzNFKZZEeoy/0B8Zm+nz
+# KBgSWG52lCO1w+nCg6XpCtklTJXeIg283hw7TmmsZXR+SMbjbrEOvZ3fP2VxIgeR
+# 28Y90ZStd3F9VuA5RVynb/whITPAo9b75Zr4Ta6Mj3URm26QZYMn/FnbuTegcoRc
+# FEZ9FOqM5T6MTdtr/n74lIT/ug0eeOzmZ6QTFg33otX+bFRsIolvykE1jive4PuE
+# SaT8zzVeFWDAMDtozNgLctkGD1ZjkEyZtJrLl5ya0m5doH/ScpaZCZVl6pNUOCyb
+# Mc/kxC6EAmSJY24L0yYKD1Nkddsnb/ItVKi/2nXpQNMu1PT5prW83vV8d67WowuU
+# s0HdY4H8AMLGvdL/WHEj3ZnqMqAQQP9u3Ai9t+5eQ02GDwy0ODjdzi0xlp70W+ow
+# 63/0++YDEX1M0iwgUHwbrJvfpklkZQvw3+kv3vUPItdwroczk9icflf55W1zOEKA
+# cJVAIXpcMCU9AgMBAAGjggGVMIIBkTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQU
+# yWOKMC7USvtulPPm40B+9ezN4jAfBgNVHSMEGDAWgBTvb1NK6eQGfHrK4pBW9i/U
+# SezLTjAOBgNVHQ8BAf8EBAMCB4AwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwgZUG
+# CCsGAQUFBwEBBIGIMIGFMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2Vy
+# dC5jb20wXQYIKwYBBQUHMAKGUWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9E
+# aWdpQ2VydFRydXN0ZWRHNFRpbWVTdGFtcGluZ1JTQTQwOTZTSEEyNTYyMDI1Q0Ex
+# LmNydDBfBgNVHR8EWDBWMFSgUqBQhk5odHRwOi8vY3JsMy5kaWdpY2VydC5jb20v
+# RGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hBMjU2MjAyNUNB
+# MS5jcmwwIAYDVR0gBBkwFzAIBgZngQwBBAIwCwYJYIZIAYb9bAcBMA0GCSqGSIb3
+# DQEBCwUAA4ICAQCNxTphHp1SCt+ZrAmAfn0oQLFr0mLywSLaDXQIENoyKqxrFbJb
+# lzCVP/pkXmwXOdrOpWygLzlT12os5ipDCy35RBCg2UMeApEtrfGhz45F4Wt4WGdN
+# dIbRWt3YTYJmpR+b7lr4d7Uwn+H600u4D7RnOGf8Wj4UNgAdZkfHhHv1mx9EVh71
+# SJelcEN/oORSjXzdjfw1iZH9d8Nh/thn6hH23d+VsPAr6GAYyzSA02nXD1nYLI7I
+# jmiv+xLCiYC41DSFYL3GhTiy0PxpawPtGRyaBVGzq+UiTfM8pD7KVyF5aQyWP4Kh
+# VGUUTnmm/RlYJoW3TiXA/+t0YcT2oRVBm3JETjajHug2AL+v5jhtKVnd3D0rbHXE
+# u27o+Q8p4sEWPMqKDB+qbceb6T/6WcwTwXmQ9lOCLLYcsQeSWmvKqzpAec9etE14
+# jOQAzLKWdE3w/TCaKtLRaRT7LCkRYVnhA2D73FLje1O5b3HR5eHs0NzU/+xX7NbE
+# dcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94lbUveOiJBI+xZEbGRsMNbXmMREUTg
+# u+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H5Mh7QfieAIjWagkJNt68Yfim6cjE
+# zVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCyatf8R1hSjzSvdN8yWQPT9gzCCBrQw
+# ggScoAMCAQICEA3HrFcF/yGZLkBDIgw6SYYwDQYJKoZIhvcNAQELBQAwYjELMAkG
+# A1UEBhMCVVMxFTATBgNVBAoTDERpZ2lDZXJ0IEluYzEZMBcGA1UECxMQd3d3LmRp
+# Z2ljZXJ0LmNvbTEhMB8GA1UEAxMYRGlnaUNlcnQgVHJ1c3RlZCBSb290IEc0MB4X
+# DTI1MDUwNzAwMDAwMFoXDTM4MDExNDIzNTk1OVowaTELMAkGA1UEBhMCVVMxFzAV
+# BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
+# IEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENBMTCCAiIwDQYJ
+# KoZIhvcNAQEBBQADggIPADCCAgoCggIBALR4MdMKmEFyvjxGwBysddujRmh0tFEX
+# nU2tjQ2UtZmWgyxU7UNqEY81FzJsQqr5G7A6c+Gh/qm8Xi4aPCOo2N8S9SLrC6Kb
+# ltqn7SWCWgzbNfiR+2fkHUiljNOqnIVD/gG3SYDEAd4dg2dDGpeZGKe+42DFUF0m
+# R/vtLa4+gKPsYfwEu7EEbkC9+0F2w4QJLVSTEG8yAR2CQWIM1iI5PHg62IVwxKSp
+# O0XaF9DPfNBKS7Zazch8NF5vp7eaZ2CVNxpqumzTCNSOxm+SAWSuIr21Qomb+zzQ
+# WKhxKTVVgtmUPAW35xUUFREmDrMxSNlr/NsJyUXzdtFUUt4aS4CEeIY8y9IaaGBp
+# PNXKFifinT7zL2gdFpBP9qh8SdLnEut/GcalNeJQ55IuwnKCgs+nrpuQNfVmUB5K
+# lCX3ZA4x5HHKS+rqBvKWxdCyQEEGcbLe1b8Aw4wJkhU1JrPsFfxW1gaou30yZ46t
+# 4Y9F20HHfIY4/6vHespYMQmUiote8ladjS/nJ0+k6MvqzfpzPDOy5y6gqztiT96F
+# v/9bH7mQyogxG9QEPHrPV6/7umw052AkyiLA6tQbZl1KhBtTasySkuJDpsZGKdls
+# jg4u70EwgWbVRSX1Wd4+zoFpp4Ra+MlKM2baoD6x0VR4RjSpWM8o5a6D8bpfm4CL
+# KczsG7ZrIGNTAgMBAAGjggFdMIIBWTASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1Ud
+# DgQWBBTvb1NK6eQGfHrK4pBW9i/USezLTjAfBgNVHSMEGDAWgBTs1+OC0nFdZEzf
+# Lmc/57qYrhwPTzAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUHAwgw
+# dwYIKwYBBQUHAQEEazBpMCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5kaWdpY2Vy
+# dC5jb20wQQYIKwYBBQUHMAKGNWh0dHA6Ly9jYWNlcnRzLmRpZ2ljZXJ0LmNvbS9E
+# aWdpQ2VydFRydXN0ZWRSb290RzQuY3J0MEMGA1UdHwQ8MDowOKA2oDSGMmh0dHA6
+# Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdpQ2VydFRydXN0ZWRSb290RzQuY3JsMCAG
+# A1UdIAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwHATANBgkqhkiG9w0BAQsFAAOC
+# AgEAF877FoAc/gc9EXZxML2+C8i1NKZ/zdCHxYgaMH9Pw5tcBnPw6O6FTGNpoV2V
+# 4wzSUGvI9NAzaoQk97frPBtIj+ZLzdp+yXdhOP4hCFATuNT+ReOPK0mCefSG+tXq
+# GpYZ3essBS3q8nL2UwM+NMvEuBd/2vmdYxDCvwzJv2sRUoKEfJ+nN57mQfQXwcAE
+# GCvRR2qKtntujB71WPYAgwPyWLKu6RnaID/B0ba2H3LUiwDRAXx1Neq9ydOal95C
+# HfmTnM4I+ZI2rVQfjXQA1WSjjf4J2a7jLzWGNqNX+DF0SQzHU0pTi4dBwp9nEC8E
+# AqoxW6q17r0z0noDjs6+BFo+z7bKSBwZXTRNivYuve3L2oiKNqetRHdqfMTCW/Nm
+# KLJ9M+MtucVGyOxiDf06VXxyKkOirv6o02OoXN4bFzK0vlNMsvhlqgF2puE6Fndl
+# ENSmE+9JGYxOGLS/D284NHNboDGcmWXfwXRy4kbu4QFhOm0xJuF2EZAOk5eCkhSx
+# ZON3rGlHqhpB/8MluDezooIs8CVnrpHMiD2wL40mm53+/j7tFaxYKIqL0Q4ssd8x
+# HZnIn/7GELH3IdvG2XlM9q7WP/UwgOkw/HQtyRN62JK4S1C8uw3PdBunvAZapsiI
+# 5YKdvlarEvf8EA+8hcpSM9LHJmyrxaFtoza2zNaQ9k+5t1wwggWNMIIEdaADAgEC
+# AhAOmxiO+dAt5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVT
+# MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+# b20xJDAiBgNVBAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4
+# MDEwMDAwMDBaFw0zMTExMDkyMzU5NTlaMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
+# EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNV
+# BAMTGERpZ2lDZXJ0IFRydXN0ZWQgUm9vdCBHNDCCAiIwDQYJKoZIhvcNAQEBBQAD
+# ggIPADCCAgoCggIBAL/mkHNo3rvkXUo8MCIwaTPswqclLskhPfKK2FnC4SmnPVir
+# dprNrnsbhA3EMB/zG6Q4FutWxpdtHauyefLKEdLkX9YFPFIPUh/GnhWlfr6fqVcW
+# WVVyr2iTcMKyunWZanMylNEQRBAu34LzB4TmdDttceItDBvuINXJIB1jKS3O7F5O
+# yJP4IWGbNOsFxl7sWxq868nPzaw0QF+xembud8hIqGZXV59UWI4MK7dPpzDZVu7K
+# e13jrclPXuU15zHL2pNe3I6PgNq2kZhAkHnDeMe2scS1ahg4AxCN2NQ3pC4FfYj1
+# gj4QkXCrVYJBMtfbBHMqbpEBfCFM1LyuGwN1XXhm2ToxRJozQL8I11pJpMLmqaBn
+# 3aQnvKFPObURWBf3JFxGj2T3wWmIdph2PVldQnaHiZdpekjw4KISG2aadMreSx7n
+# DmOu5tTvkpI6nj3cAORFJYm2mkQZK37AlLTSYW3rM9nF30sEAMx9HJXDj/chsrIR
+# t7t/8tWMcCxBYKqxYxhElRp2Yn72gLD76GSmM9GJB+G9t+ZDpBi4pncB4Q+UDCEd
+# slQpJYls5Q5SUUd0viastkF13nqsX40/ybzTQRESW+UQUOsxxcpyFiIJ33xMdT9j
+# 7CFfxCBRa2+xq4aLT8LWRV+dIPyhHsXAj6KxfgommfXkaS+YHS312amyHeUbAgMB
+# AAGjggE6MIIBNjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBTs1+OC0nFdZEzf
+# Lmc/57qYrhwPTzAfBgNVHSMEGDAWgBRF66Kv9JLLgjEtUYunpyGd823IDzAOBgNV
+# HQ8BAf8EBAMCAYYweQYIKwYBBQUHAQEEbTBrMCQGCCsGAQUFBzABhhhodHRwOi8v
+# b2NzcC5kaWdpY2VydC5jb20wQwYIKwYBBQUHMAKGN2h0dHA6Ly9jYWNlcnRzLmRp
+# Z2ljZXJ0LmNvbS9EaWdpQ2VydEFzc3VyZWRJRFJvb3RDQS5jcnQwRQYDVR0fBD4w
+# PDA6oDigNoY0aHR0cDovL2NybDMuZGlnaWNlcnQuY29tL0RpZ2lDZXJ0QXNzdXJl
+# ZElEUm9vdENBLmNybDARBgNVHSAECjAIMAYGBFUdIAAwDQYJKoZIhvcNAQEMBQAD
+# ggEBAHCgv0NcVec4X6CjdBs9thbX979XB72arKGHLOyFXqkauyL4hxppVCLtpIh3
+# bb0aFPQTSnovLbc47/T/gLn4offyct4kvFIDyE7QKt76LVbP+fT3rDB6mouyXtTP
+# 0UNEm0Mh65ZyoUi0mcudT6cGAxN3J0TU53/oWajwvy8LpunyNDzs9wPHh6jSTEAZ
+# NUZqaVSwuKFWjuyk1T3osdz9HNj0d1pcVIxv76FQPfx2CWiEn2/K2yCNNWAcAgPL
+# ILCsWKAOQGPFmCLBsln1VWvPJ6tsds5vIy30fnFqI2si/xK4VC0nftg62fC2h5b9
+# W9FcrBjDTZ9ztwGpn1eqXijiuZQxggN8MIIDeAIBATB9MGkxCzAJBgNVBAYTAlVT
+# MRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNlcnQgVHJ1
+# c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBDQTECEAhP
+# 3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCggdEwGgYJKoZIhvcNAQkDMQ0G
+# CyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjExMjYxNTAzMTZaMCsGCyqG
+# SIb3DQEJEAIMMRwwGjAYMBYEFFHZq9oDSXPYT0JmrKSCSOazacQ5MC8GCSqGSIb3
+# DQEJBDEiBCDYrZw/0bv07itW3QhCWeVwP9wrCYu4ZKTsr3sG8PKUbDA3BgsqhkiG
+# 9w0BCRACLzEoMCYwJDAiBCAtoJ2n9BMfn+cttsXm6cllZ1WvBD8ep0LMDSEg4UHr
+# /DANBgkqhkiG9w0BAQEFAASCAgAUQnBKUR9Z97mhqSIBqJXru3ohqnGhlgtlu1mr
+# tumkHw1cmQFM50RNpkxhMTelpv5VFOtrAx3CNJo7qSIn7Y6nf9kaZVKye/Tvk6O+
+# FCu9PsYyIEgmSFE5X/CsUfZIkNgGE3bOOTWjfjlcCyKvPqbeZamiIyXvSd85h59K
+# 2leYpESJX67MUmtHnG+q0hFWPJ6s/ZgDWIGFyMFhqV7mzgnU+47Fe4cVoO5gveyD
+# aL9uId7vPaTVTo8LJTAxoklVeWCiIj8tu7cj19EVnZFV/C0kMa9cM8Hbib/NX/dF
+# qj/GajXQQGfjic+93/kQmqCZ4MzDF20e8YJNFd/8P2usFWfaxXOWHKqSbekBAxYN
+# c92ZRpzfM9mVXQ7H2g2wZ2i3KlLMNyzgPVjF+0+W7qANMSRlelSkHwKEc21mIW9k
+# OBj3gAdLBT9H8UgWr05FJFHzyy5q7M39jlyd45rFYPPGVIXWya3BkgwTEv7GoKV2
+# DWCM0yed12slO5AFGlBS6lC4R8CdnuGrrdWt9JRLGtgAI5p4H+YgXmA3u109EgFC
+# yjOt6E7lU/LbY9aeMy9osYvls6JMnI8IHEJnqRvry9P8mTbJeob4olcddN860NfW
+# 9f93vHwC9BFj75BQ0ncoy0w6+VRtI178SYiSI4MYkpyQRtwHpc7AobUT3L4paUpd
+# S1ZQEQ==
+# SIG # End signature block

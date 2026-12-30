@@ -85,6 +85,12 @@ param(
     [switch]$AskPassphrase,
 
     [Parameter(ParameterSetName = 'Run')]
+    [securestring]$ApiKey,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$AskApiKey,
+
+    [Parameter(ParameterSetName = 'Run')]
     [int]$ClearClipboardSeconds = -1,
 
     [Parameter(ParameterSetName = 'Run')]
@@ -2121,10 +2127,16 @@ function Invoke-LocalAIHttpRequest {
         [Parameter(Mandatory)]
         [string]$Uri,
         [string]$JsonBody,
+        [securestring]$ApiKey,
         [int]$TimeoutSeconds = 45,
         [int]$ConnectTimeoutMs = 1500
     )
 
+    $authenticated = $null -ne $ApiKey -and $ApiKey.Length -gt 0
+    if ($authenticated) {
+        # Ani vyjimka pro vzdaleny HTTP server neopravnuje k prenosu klice.
+        Assert-SafeLocalAIEndpoint -Endpoint $Uri
+    }
     if (-not (Test-LocalAITcpReachable -Uri $Uri -ConnectTimeoutMs $ConnectTimeoutMs)) {
         throw [System.Net.WebException]::new("AI server '$Uri' is unreachable within ${ConnectTimeoutMs} ms (offline or blocked).")
     }
@@ -2141,7 +2153,27 @@ function Invoke-LocalAIHttpRequest {
         $params['Body'] = [System.Text.Encoding]::UTF8.GetBytes($JsonBody)
     }
 
-    return Invoke-RestMethod @params
+    if (-not $authenticated) { return Invoke-RestMethod @params }
+
+    $token = [System.Net.NetworkCredential]::new('', $ApiKey).Password
+    try {
+        if ($token -match '[^\x21-\x7E]') { throw 'Invalid API key format.' }
+        $params.Headers = @{ Authorization = "Bearer $token" }
+        return Invoke-RestMethod @params
+    }
+    catch [System.Net.WebException] {
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -in 401, 403) {
+            throw 'AI server rejected access (HTTP 401/403). Check the API key and permissions.'
+        }
+        throw 'Authenticated AI request failed. Check the endpoint and server.'
+    }
+    catch {
+        throw 'Authenticated AI request failed. Check the API key and endpoint.'
+    }
+    finally {
+        $params.Remove('Headers')
+        $token = $null
+    }
 }
 
 function ConvertFrom-LocalAIJsonResponse {
@@ -2215,6 +2247,7 @@ function Get-LocalAINerCandidates {
         [hashtable]$Config,
         [ValidateSet('Ollama', 'llama.cpp')][string]$Provider,
         [string]$ModelOverride,
+        [securestring]$ApiKey,
         [string]$EndpointOverride
     )
 
@@ -2293,7 +2326,7 @@ Rules:
             }
         }
         $bodyJson = $requestObj | ConvertTo-Json -Depth 6 -Compress
-        $resp = Invoke-LocalAIHttpRequest -Method POST -Uri $uri -JsonBody $bodyJson -TimeoutSeconds $timeout -ConnectTimeoutMs $connectMs
+        $resp = Invoke-LocalAIHttpRequest -ApiKey $ApiKey -Method POST -Uri $uri -JsonBody $bodyJson -TimeoutSeconds $timeout -ConnectTimeoutMs $connectMs
         try {
             if ($Provider -eq 'llama.cpp') {
                 $choice = $resp.choices[0]
@@ -3796,9 +3829,10 @@ function Test-OllamaConnection {
     [CmdletBinding()]
     param(
         [string]$Endpoint,
-        [int]$TimeoutSeconds = 5
+        [int]$TimeoutSeconds = 5,
+        [securestring]$ApiKey
     )
-    Test-LocalAIConnection -AIProvider Ollama -Endpoint $Endpoint -TimeoutSeconds $TimeoutSeconds
+    Test-LocalAIConnection -ApiKey $ApiKey -AIProvider Ollama -Endpoint $Endpoint -TimeoutSeconds $TimeoutSeconds
 }
 
 function Test-LocalAIConnection {
@@ -3807,14 +3841,15 @@ function Test-LocalAIConnection {
         [ValidateSet('Ollama', 'llama.cpp')][string]$AIProvider,
         [string]$Endpoint,
         [int]$TimeoutSeconds = 5,
-        [hashtable]$Config
+        [hashtable]$Config,
+        [securestring]$ApiKey
     )
     $cfg = if ($Config) { $Config } else { Get-SecMaskConfig }
     if (-not $AIProvider) { $AIProvider = $cfg.AIProvider }
     $ep = if ($Endpoint) { $Endpoint.TrimEnd('/') } else { Get-LocalAIEndpoint -Config $cfg -Provider $AIProvider }
     $path = if ($AIProvider -eq 'llama.cpp') { 'v1/models' } else { 'api/tags' }
     try {
-        $resp = Invoke-LocalAIHttpRequest -Method GET -Uri "$ep/$path" -TimeoutSeconds $TimeoutSeconds -ConnectTimeoutMs $cfg.OllamaConnectTimeoutMs
+        $resp = Invoke-LocalAIHttpRequest -ApiKey $ApiKey -Method GET -Uri "$ep/$path" -TimeoutSeconds $TimeoutSeconds -ConnectTimeoutMs $cfg.OllamaConnectTimeoutMs
         if ($AIProvider -eq 'llama.cpp') {
             if ($resp.data -isnot [array]) { throw 'Invalid llama.cpp model list.' }
             $models = @($resp.data | ForEach-Object { $_.id })
@@ -3862,6 +3897,7 @@ function Protect-SensitiveText {
         [switch]$IncludePromptPrefix,
         [ValidateSet('Ollama', 'llama.cpp')]
         [string]$AIProvider,
+        [securestring]$ApiKey,
         [Alias('AIEndpoint')]
         [string]$OllamaEndpoint,
         [Alias('AIModel')]
@@ -3957,7 +3993,7 @@ function Protect-SensitiveText {
         if ($runAI -and -not [string]::IsNullOrWhiteSpace($currentText)) {
             try {
                 $provider = if ($AIProvider) { $AIProvider } else { $cfg.AIProvider }
-                $aiCandidates = Get-LocalAINerCandidates -Provider $provider `
+                $aiCandidates = Get-LocalAINerCandidates -ApiKey $ApiKey -Provider $provider `
                     -Text $currentText `
                     -Config $cfg `
                     -ModelOverride $OllamaModel `
@@ -4094,6 +4130,7 @@ function Invoke-MaskClipboard {
         [switch]$IncludePromptPrefix,
         [ValidateSet('Ollama', 'llama.cpp')]
         [string]$AIProvider,
+        [securestring]$ApiKey,
         [Alias('AIEndpoint')]
         [string]$OllamaEndpoint,
         [Alias('AIModel')]
@@ -4110,6 +4147,7 @@ function Invoke-MaskClipboard {
         throw "Clipboard is empty."
     }
     $maskParams = @{
+        ApiKey              = $ApiKey
         Text                = $clip
         UseLocalAI          = $UseLocalAI
         StrictAI            = $StrictAI
@@ -4489,6 +4527,10 @@ $script:XamlText = @'
 
                 <WrapPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <CheckBox x:Name="ChkUseLocalAI" Content="Pouzit lokalni AI"/>
+                    <TextBlock Text="API klic (volitelny):" VerticalAlignment="Center" Foreground="{StaticResource TextMuted}" Margin="0,0,6,0"/>
+                    <PasswordBox x:Name="TxtApiKey" Width="150" Height="26" Margin="0,0,12,0" Background="#0F172A" Foreground="#F1F5F9"
+                                 BorderBrush="#334155" VerticalContentAlignment="Center" Padding="6,2"
+                                 ToolTip="Klic bez prefixu Bearer pro test i anonymizaci. Pri zmene serveru se vymaze."/>
                     <CheckBox x:Name="ChkAllowInsecureOllama" Content="Povolit vzdalenou AI pres HTTP" ToolTip="Povoli odeslani na ne-loopback HTTP endpoint bez TLS"/>
                     <CheckBox x:Name="ChkEntropy" Content="Detekce entropie (neoznacena hesla)" IsChecked="True"/>
                     <CheckBox x:Name="ChkStrictRedaction" Content="Prisna redakce (nevratna)" ToolTip="Tajemstvi a PII se nevratne rediguji misto ukladani do Vaultu"/>
@@ -4704,7 +4746,7 @@ $window = [Windows.Markup.XamlReader]::Load($reader)
 
 $ctrl = @{}
 foreach ($name in @(
-    'CmbAIProvider', 'OllamaStatusBadge', 'OllamaStatusDot', 'OllamaStatusText', 'TxtOllamaEndpoint', 'CmbOllamaModel', 'BtnTestOllama',
+    'TxtApiKey', 'CmbAIProvider', 'OllamaStatusBadge', 'OllamaStatusDot', 'OllamaStatusText', 'TxtOllamaEndpoint', 'CmbOllamaModel', 'BtnTestOllama',
     'CmbSession', 'BtnNewSession', 'BtnRefreshSessions', 'BtnPurgeSession', 'CmbTokenFormat', 'TxtPassphrase',
     'ChkUseLocalAI', 'ChkAllowInsecureOllama', 'ChkEntropy', 'ChkStrictRedaction', 'ChkPromptPrefix', 'ChkWordWrap', 'TxtCustomTerms',
     'BtnPasteInput', 'BtnOpenFile', 'BtnClearInput', 'TxtInput', 'LblInputStats',
@@ -4736,6 +4778,7 @@ $ctrl.CmbAIProvider.ItemsSource = @('Ollama', 'llama.cpp')
 $resetAIStatus = {
     $ctrl.OllamaStatusText.Text = 'Neovereno'
     $ctrl.OllamaStatusDot.Fill = [System.Windows.Media.Brushes]::SlateGray
+    $ctrl.TxtApiKey.Clear()
     $ctrl.CmbOllamaModel.Items.Clear()
     $ctrl.CmbOllamaModel.Text = ''
 }.GetNewClosure()
@@ -4761,7 +4804,7 @@ $script:App.SetBusy = {
     param([bool]$IsBusy, [string]$StatusMsg = '')
     $c = $script:App.Controls
     $c.BusyProgress.Visibility = if ($IsBusy) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
-    foreach ($btnName in @('BtnAnonymize', 'BtnDeanonymize', 'BtnClipMask', 'BtnClipUnmask', 'BtnTestOllama', 'BtnNewSession', 'BtnPurgeSession', 'CmbAIProvider', 'TxtOllamaEndpoint', 'CmbOllamaModel')) {
+    foreach ($btnName in @('BtnAnonymize', 'BtnDeanonymize', 'BtnClipMask', 'BtnClipUnmask', 'BtnTestOllama', 'BtnNewSession', 'BtnPurgeSession', 'TxtApiKey', 'CmbAIProvider', 'TxtOllamaEndpoint', 'CmbOllamaModel')) {
         $c[$btnName].IsEnabled = (-not $IsBusy)
     }
     if ($StatusMsg) {
@@ -4958,6 +5001,7 @@ $script:App.DoAnonymize = {
         DisableEntropy      = (-not [bool]$c.ChkEntropy.IsChecked)
         StrictRedaction     = [bool]$c.ChkStrictRedaction.IsChecked
         IncludePromptPrefix = [bool]$c.ChkPromptPrefix.IsChecked
+        ApiKey              = $c.TxtApiKey.SecurePassword
         AIProvider          = [string]$c.CmbAIProvider.SelectedItem
         OllamaEndpoint      = [string]$c.TxtOllamaEndpoint.Text
         OllamaModel         = $c.CmbOllamaModel.Text.Trim()
@@ -4970,10 +5014,11 @@ $script:App.DoAnonymize = {
         -BusyMessage $(if ($argsMap.UseLocalAI) { 'Anonymizuji (Regex + Entropie + AI NER)...' } else { 'Anonymizuji (Deterministicky + Entropie)...' }) `
         -ArgsMap $argsMap `
         -WorkScript {
-            param($Text, $SessionId, $TokenFormat, $UseLocalAI, $AllowInsecureOllama, $DisableEntropy, $StrictRedaction, $IncludePromptPrefix, $AIProvider, $OllamaEndpoint, $OllamaModel, $CustomTerms, $Passphrase, $VaultDirectory)
+            param($Text, $SessionId, $TokenFormat, $UseLocalAI, $AllowInsecureOllama, $DisableEntropy, $StrictRedaction, $IncludePromptPrefix, $AIProvider, $ApiKey, $OllamaEndpoint, $OllamaModel, $CustomTerms, $Passphrase, $VaultDirectory)
             $p = @{
                 Text                = $Text
                 TokenFormat         = $TokenFormat
+                ApiKey              = $ApiKey
                 AIProvider          = $AIProvider
                 UseLocalAI          = $UseLocalAI
                 AllowInsecureOllama = $AllowInsecureOllama
@@ -5219,10 +5264,10 @@ $ctrl.BtnTestOllama.Add_Click({
     $ep = $ep.Trim()
     & $script:App.RunAsync `
         -BusyMessage "Overuji spojeni na $ep..." `
-        -ArgsMap @{ Endpoint = $ep; AIProvider = $provider } `
+        -ArgsMap @{ Endpoint = $ep; AIProvider = $provider; ApiKey = $script:App.Controls.TxtApiKey.SecurePassword } `
         -WorkScript {
-            param($Endpoint, $AIProvider)
-            Test-LocalAIConnection -AIProvider $AIProvider -Endpoint $Endpoint -TimeoutSeconds 5
+            param($Endpoint, $AIProvider, $ApiKey)
+            Test-LocalAIConnection -ApiKey $ApiKey -AIProvider $AIProvider -Endpoint $Endpoint -TimeoutSeconds 5
         } `
         -OnSuccess {
             param($results)
@@ -5408,6 +5453,14 @@ function Write-OutputContent {
 $cfgOverride = if ($ConfigPath) { Get-SecMaskConfig -CustomConfigPath (Resolve-CliPath $ConfigPath) } else { $null }
 $resolvedVaultDir = if ($VaultDirectory) { Resolve-CliPath $VaultDirectory } else { $null }
 
+function Read-LocalAIKey {
+    param([switch]$Interactive)
+    if ($null -ne $ApiKey) { return $ApiKey }
+    if ($Interactive -or $AskApiKey) {
+        return Read-Host -Prompt 'API klic bez Bearer (Enter = bez klice)' -AsSecureString
+    }
+}
+
 function Read-AIProvider {
     param([string]$DefaultProvider)
     $answer = Read-Host "Lokalni AI: 1) Ollama  2) llama.cpp [Enter: $DefaultProvider]"
@@ -5445,6 +5498,7 @@ if (-not $Mode) {
             }
             if ($mParams.UseLocalAI) {
                 $mParams.AIProvider = $AIProvider
+                $mParams.ApiKey = Read-LocalAIKey -Interactive
                 $mParams.StrictAI = $StrictAI
                 if ($OllamaEndpoint) { $mParams.AIEndpoint = $OllamaEndpoint }
                 if ($OllamaModel) { $mParams.AIModel = $OllamaModel }
@@ -5453,7 +5507,7 @@ if (-not $Mode) {
             if ($ClearClipboardSeconds -ge 0) { $mParams['ClearClipboardAfterSeconds'] = $ClearClipboardSeconds }
             if ($resolvedVaultDir) { $mParams['VaultDirectory'] = $resolvedVaultDir }
             if ($cfgOverride) { $mParams['Config'] = $cfgOverride }
-            $res = Invoke-MaskClipboard @mParams
+            try { $res = Invoke-MaskClipboard @mParams } finally { $mParams.Remove('ApiKey') }
             Write-Host "[OK] SessionId: $($res.SessionId) | Nahrazeno: $($res.ReplacedCount) | Unikatnich tokenu: $($res.UniqueTokens)" -ForegroundColor Green
             Write-Host "Anonymizovany text je ve schrance. Toto SessionId si uschovejte pro navrat hodnot." -ForegroundColor Yellow
         }
@@ -5474,7 +5528,7 @@ if (-not $Mode) {
         }
         '4' {
             $provider = if ($AIProvider) { $AIProvider } else { Read-AIProvider $cfg.AIProvider }
-            Test-LocalAIConnection -AIProvider $provider -Endpoint $OllamaEndpoint -Config $cfg | Format-List
+            Test-LocalAIConnection -ApiKey (Read-LocalAIKey -Interactive) -AIProvider $provider -Endpoint $OllamaEndpoint -Config $cfg | Format-List
         }
         '5' {
             $sid = Read-Host "Zadejte SessionId ke smazani"
@@ -5499,6 +5553,7 @@ switch ($Mode) {
         $tcParams = @{ Endpoint = $OllamaEndpoint; Config = $cfgOverride }
         if ($Mode -eq 'TestOllama') { $tcParams.AIProvider = 'Ollama' }
         elseif ($AIProvider) { $tcParams.AIProvider = $AIProvider }
+        $tcParams.ApiKey = Read-LocalAIKey
         Test-LocalAIConnection @tcParams | Format-List | Out-Host
     }
     'ListSessions' {
@@ -5528,6 +5583,7 @@ switch ($Mode) {
             IncludePromptPrefix = $IncludePromptPrefix
         }
         if ($SessionId) { $pParams['SessionId'] = $SessionId }
+        if ($UseLocalAI) { $pParams.ApiKey = Read-LocalAIKey }
         if ($AIProvider) { $pParams['AIProvider'] = $AIProvider }
         if ($OllamaEndpoint) { $pParams['OllamaEndpoint'] = $OllamaEndpoint }
         if ($OllamaModel) { $pParams['OllamaModel'] = $OllamaModel }
